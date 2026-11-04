@@ -51,7 +51,7 @@ use gawain::oracle::nuxmv::{exclusive_groups, Nuxmv};
 use gawain::oracle::process::Limits;
 use gawain::oracle::traces::TraceSet;
 use gawain::oracle::{Backend, Oracle, Words};
-use gawain::search::{gate, invariant, search, Params, Rng};
+use gawain::search::{gate, invariant, search, Params, Report, Rng};
 
 const USAGE: &str = "usage: weaken (--model m.smv --atoms a,b,... | --traces t.trace) --ltl 'φ' --seed N --generations G --population P [--exclusive a,b,...]...";
 
@@ -318,6 +318,7 @@ fn run<B: Backend>(
         &mut oracle,
         GATE_LIMITS,
         SEARCH_LIMITS,
+        Report::Weakenings,
     );
     let gate_wall = gate_start.elapsed().as_secs_f64();
     for error in &outcome.errors {

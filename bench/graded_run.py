@@ -34,7 +34,7 @@ over the negations, `crossover-0`, `crossover-0.5`, `crossover-0.9`, `monotone-0
 operator-rate sweep, `weakening` for the
 weakening filter, which is search_bench's default, and `mutation-weakening`,
 `tuned`, `mutation-tuned`, `monotone-1` and `weaken-walk` for the headline
-rerun with the filter on; see ARMS. The `random` and
+rerun with the filter on, and `repair` for repair mode; see ARMS. The `random` and
 `states` arms of the ablation ran from commit `ddd9648` (tag `archive/graded-arms`),
 whose code was removed; see "Graded status" in `docs/dev/search.md`.
 
@@ -114,6 +114,10 @@ ARMS = {
     'weaken-walk': ['--status', 'binary', '--search', 'random', '--crossover-rate', '0',
                     '--monotone-share', '1', '--monotone-direction', 'weaken',
                     '--weakening', 'demote'],
+    # Repair mode: the gate reports any maximal holder that is not valid,
+    # weakening or not, and the search keeps such holders at status 1
+    # ("Repair mode" in docs/dev/search.md).
+    'repair': ['--status', 'binary', '--weakening', 'ignore', '--output', 'any'],
 }
 
 

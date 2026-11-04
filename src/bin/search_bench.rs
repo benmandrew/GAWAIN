@@ -12,6 +12,7 @@
 //!     [--initial ignore|flag|filter] [--search ga|random]
 //!     [--semantic accepted|rejected] [--weakening ignore|demote]
 //!     [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken]
+//!     [--output weakenings|any]
 //! ```
 //!
 //! - `nuxmv`: `--model` is an SMV file, `--atoms` its DEFINEs and `--ltl`
@@ -48,8 +49,11 @@
 //! `--monotone-share`, each in [0, 1], set [`Params::crossover_rate`] and
 //! [`Params::p_monotone`] for the rate sweep (defaults 0.1 and 0.25).
 //! `--monotone-direction weaken` makes every monotone rewrite weaken
-//! ([`Params::weaken_only`]) in place of the default `both`. The JSON line holds the instance class, the repairs with
-//! their simplified forms and similarities, the search that ran, the candidates it bred and
+//! ([`Params::weaken_only`]) in place of the default `both`. `--output any`
+//! lets the gate report candidates that φ does not imply too
+//! ([`Report::Any`]), in place of the default `weakenings`. The JSON line holds the instance class, the repairs with
+//! their simplified forms, similarities and whether each is a weakening,
+//! the pairs the gate's maximality step asked, the search that ran, the candidates it bred and
 //! scored, and the counters of the oracle, the counter and the
 //! grader. It is read by `bench/graded_stats.py`.
 
@@ -71,9 +75,9 @@ use gawain::oracle::tapaal::Tapaal;
 use gawain::oracle::traces::TraceSet;
 use gawain::oracle::{implications_each, Backend, Oracle, Words};
 use gawain::rers::Model;
-use gawain::search::{gate, invariant, random_search, search, Params, Rng, Status};
+use gawain::search::{gate, invariant, random_search, search, Params, Report, Rng, Status};
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--degenerate skip|search] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--weakening ignore|demote] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--degenerate skip|search] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--weakening ignore|demote] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken] [--output weakenings|any]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -108,6 +112,7 @@ struct Args {
     initial: Initial,
     random: bool,
     side: Side,
+    output: Report,
     crossover_rate: f64,
     p_monotone: f64,
     weaken_only: bool,
@@ -216,6 +221,13 @@ fn parse_args() -> Result<Args, String> {
                     "accepted" => Side::Accepted,
                     "rejected" => Side::Rejected,
                     _ => return Err(format!("--semantic {value}: accepted or rejected")),
+                }
+            }
+            "--output" => {
+                args.output = match value.as_str() {
+                    "weakenings" => Report::Weakenings,
+                    "any" => Report::Any,
+                    _ => return Err(format!("--output {value}: weakenings or any")),
                 }
             }
             "--weakening" => {
@@ -430,6 +442,7 @@ fn search_on<B: Backend>(
             &mut oracle,
             GATE_LIMITS,
             SEARCH_LIMITS,
+            args.output,
         );
         gate_wall = gated.elapsed().as_secs_f64();
         // Whether I ∧ Init implies each repair, in one batch.
@@ -448,12 +461,13 @@ fn search_on<B: Backend>(
             }
             let _ = write!(
                 repairs,
-                "{{\"formula\":{},\"simplified\":{},\"similarity\":{:.6},\"semantic\":{:.6},\"vacuous\":{}",
+                "{{\"formula\":{},\"simplified\":{},\"similarity\":{:.6},\"semantic\":{:.6},\"vacuous\":{},\"weakening\":{}",
                 json(&repair.formula.to_string()),
                 json(&repair.simplified),
                 repair.similarity,
                 repair.semantic,
-                repair.vacuity.subformulae.len()
+                repair.vacuity.subformulae.len(),
+                repair.weakening
             );
             if let Some(flag) = flag {
                 let _ = write!(repairs, ",\"initial_trivial\":{flag}");
@@ -462,6 +476,11 @@ fn search_on<B: Backend>(
         }
         let errors: Vec<String> = outcome.errors.iter().map(|e| json(e)).collect();
         field(&mut out, "gate_errors", &format!("[{}]", errors.join(",")));
+        field(
+            &mut out,
+            "pruning_pairs",
+            &outcome.pruning_pairs.to_string(),
+        );
     }
     repairs.push(']');
     field(&mut out, "repairs", &repairs);

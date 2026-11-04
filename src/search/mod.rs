@@ -427,8 +427,10 @@ pub fn select(pool: Vec<Scored>, size: usize, status: Status) -> Vec<Scored> {
 /// A reported weakening.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repair {
-    /// φ', with M ⊨ φ' and φ ⇒ φ' both proved.
+    /// φ', with M ⊨ φ' proved, and φ ⇒ φ' too under [`Report::Weakenings`].
     pub formula: Formula,
+    /// Whether φ ⇒ φ' is proved. Always true under [`Report::Weakenings`].
+    pub weakening: bool,
     /// Its syntactic similarity to φ.
     pub similarity: f64,
     /// Its model-counting similarity to φ.
@@ -463,6 +465,22 @@ pub struct Gate {
     pub errors: Vec<String>,
     /// What the vacuity flags cost.
     pub vacuity: VacuityCounts,
+    /// The implication pairs that the maximality step asked Spot about.
+    pub pruning_pairs: usize,
+}
+
+/// Which candidates the [`gate`] may report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Report {
+    /// Only proved weakenings of φ, the problem as `PLAN.md` states it.
+    #[default]
+    Weakenings,
+    /// Any candidate that holds and is not valid, as PEREDUR's repairs need
+    /// not weaken the original ("Repair mode" in `docs/dev/search.md`).
+    /// Maximality runs within the weakenings and within the rest
+    /// separately, so a candidate that φ does not imply never drops a
+    /// weakening.
+    Any,
 }
 
 /// The cost of the gate's vacuity flags.
@@ -506,8 +524,33 @@ pub fn vacuity<B: Backend>(
     found
 }
 
+/// Which of `n` candidates are maximal: no other candidate implies it,
+/// except an equivalent one that comes later. `ask` decides a batch of
+/// pairs (i, j), "candidate i implies candidate j", and an undecided pair
+/// reads as not implied. Every ordered pair goes in one batch.
+pub fn every_pair(n: usize, ask: impl FnOnce(&[(usize, usize)]) -> Vec<bool>) -> Vec<bool> {
+    let index: Vec<(usize, usize)> = (0..n)
+        .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
+        .collect();
+    let proved = if index.is_empty() {
+        Vec::new()
+    } else {
+        ask(&index)
+    };
+    let mut implies = vec![vec![false; n]; n];
+    for (&(i, j), proved) in index.iter().zip(proved) {
+        implies[i][j] = proved;
+    }
+    // j is dropped when a strictly stronger candidate implies it, or an
+    // equivalent one that sorts before it.
+    (0..n)
+        .map(|j| !(0..n).any(|i| implies[i][j] && (i < j || !implies[j][i])))
+        .collect()
+}
+
 /// The output gate. From `population`, keeps the distinct candidates that M
-/// satisfies, that `phi` implies and that Spot does not prove valid modulo
+/// satisfies, that `phi` implies (under [`Report::Weakenings`]) and that
+/// Spot does not prove valid modulo
 /// the encoding `invariant` (one batch under `limits`; a candidate whose
 /// pair Spot cannot decide drops). Then it keeps only the maximal ones: a
 /// candidate implied by another survivor is dropped (one more batch, under
@@ -524,6 +567,7 @@ pub fn gate<B: Backend>(
     oracle: &mut Oracle<B>,
     limits: Limits,
     pruning: Limits,
+    output: Report,
 ) -> Gate {
     let mut gate = Gate::default();
     let semantics = oracle.semantics();
@@ -544,9 +588,10 @@ pub fn gate<B: Backend>(
     let mut candidates: Vec<Repair> = holding
         .iter()
         .zip(proved.chunks(2))
-        .filter(|(_, proved)| proved[0] && !proved[1])
-        .map(|(s, _)| Repair {
+        .filter(|(_, proved)| (proved[0] || output == Report::Any) && !proved[1])
+        .map(|(s, proved)| Repair {
             formula: s.formula.clone(),
+            weakening: proved[0],
             similarity: s.objectives[SIMILARITY],
             semantic: s.objectives[SEMANTIC],
             vacuity: Vacuity::default(),
@@ -558,30 +603,29 @@ pub fn gate<B: Backend>(
             .total_cmp(&a.similarity)
             .then_with(|| a.formula.cmp(&b.formula))
     });
-    // pairs[k] asks whether candidate i implies candidate j, for every i ≠ j.
-    let n = candidates.len();
-    let index: Vec<(usize, usize)> = (0..n)
-        .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
-        .collect();
-    let pairs: Vec<(&Formula, &Formula)> = index
-        .iter()
-        .map(|&(i, j)| (&candidates[i].formula, &candidates[j].formula))
-        .collect();
-    let (proved, error) = implications_each(&pairs, semantics, pruning);
-    gate.errors.extend(error);
-    let mut implies = vec![vec![false; n]; n];
-    for (&(i, j), proved) in index.iter().zip(proved) {
-        implies[i][j] = proved;
+    let mut kept = vec![false; candidates.len()];
+    for weakening in [true, false] {
+        let class: Vec<usize> = (0..candidates.len())
+            .filter(|&i| candidates[i].weakening == weakening)
+            .collect();
+        let maximal = every_pair(class.len(), |pairs| {
+            gate.pruning_pairs += pairs.len();
+            let pairs: Vec<(&Formula, &Formula)> = pairs
+                .iter()
+                .map(|&(i, j)| (&candidates[class[i]].formula, &candidates[class[j]].formula))
+                .collect();
+            let (proved, error) = implications_each(&pairs, semantics, pruning);
+            gate.errors.extend(error);
+            proved
+        });
+        for (i, maximal) in class.into_iter().zip(maximal) {
+            kept[i] = maximal;
+        }
     }
-    // j is dropped when a strictly stronger survivor implies it, or an
-    // equivalent one that sorts before it.
-    let dropped: Vec<bool> = (0..n)
-        .map(|j| (0..n).any(|i| implies[i][j] && (i < j || !implies[j][i])))
-        .collect();
     gate.repairs = candidates
         .into_iter()
-        .zip(dropped)
-        .filter(|(_, dropped)| !dropped)
+        .zip(kept)
+        .filter(|(_, kept)| *kept)
         .map(|(repair, _)| repair)
         .collect();
     for repair in &mut gate.repairs {

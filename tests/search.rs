@@ -23,8 +23,8 @@ use gawain::oracle::nuxmv::{exclusive_groups, Nuxmv};
 use gawain::oracle::process::Limits;
 use gawain::oracle::{implications, Backend, Oracle, Semantics, Verdict, Words};
 use gawain::search::{
-    drop_valid, gate, invariant, monotone_rewrite, vacuity, Direction, Rng, Scored, Vacuity,
-    VacuityCounts, STATUS,
+    drop_valid, gate, invariant, monotone_rewrite, vacuity, Direction, Report, Rng, Scored,
+    Vacuity, VacuityCounts, STATUS,
 };
 
 const LIMITS: Limits = Limits {
@@ -120,11 +120,62 @@ fn the_gate_keeps_maximal_proved_weakenings() {
         &mut oracle,
         LIMITS,
         LIMITS,
+        Report::Weakenings,
     );
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     let kept: Vec<Formula> = outcome.repairs.iter().map(|r| r.formula.clone()).collect();
     assert_eq!(kept, [parse("G (a -> X b | X X b)")]);
     assert_eq!(outcome.repairs[0].vacuity, Vacuity::default());
+}
+
+#[test]
+fn repair_mode_reports_maximal_holders_of_each_class() {
+    if !have(
+        &["nuXmv", "ltlfilt"],
+        "repair_mode_reports_maximal_holders_of_each_class",
+    ) {
+        return;
+    }
+    let mut oracle = oracle_on(
+        "free.smv",
+        "MODULE main\nVAR a : boolean; b : boolean;\n",
+        &["a", "b"],
+    );
+    let phi = parse("G (a -> X b)");
+    let population = [
+        // Weakenings: the second implies the first.
+        scored("G (a -> F b)", true, &phi),
+        scored("G (a -> X b | X X b)", true, &phi),
+        // Not implied by φ: F b implies F (a | b), and G F b implies the
+        // weakening G (a -> F b), which still stays.
+        scored("F (a | b)", true, &phi),
+        scored("F b", true, &phi),
+        scored("G F b", true, &phi),
+        // Valid, so never a repair.
+        scored("F b | G !b", true, &phi),
+    ];
+    let outcome = gate(
+        &phi,
+        &population,
+        &Formula::tt(),
+        &mut oracle,
+        LIMITS,
+        LIMITS,
+        Report::Any,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let mut kept: Vec<(String, bool)> = (outcome.repairs.iter())
+        .map(|r| (r.formula.to_string(), r.weakening))
+        .collect();
+    kept.sort();
+    let mut expected: Vec<(String, bool)> = [("G (a -> X b | X X b)", true), ("G F b", false)]
+        .into_iter()
+        .map(|(f, w)| (parse(f).to_string(), w))
+        .collect();
+    expected.sort();
+    assert_eq!(kept, expected);
+    // Two weakenings and three others, every ordered pair of each class.
+    assert_eq!(outcome.pruning_pairs, 2 + 6);
 }
 
 #[test]
@@ -223,12 +274,21 @@ fn the_gate_drops_validity_modulo_the_encoding_and_flags_vacuity() {
         &mut oracle,
         LIMITS,
         LIMITS,
+        Report::Weakenings,
     );
     assert!(plain
         .repairs
         .iter()
         .any(|r| r.formula == population[0].formula));
-    let outcome = gate(&phi, &population, &invariant, &mut oracle, LIMITS, LIMITS);
+    let outcome = gate(
+        &phi,
+        &population,
+        &invariant,
+        &mut oracle,
+        LIMITS,
+        LIMITS,
+        Report::Weakenings,
+    );
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     let flags: Vec<(Formula, Vec<Formula>)> = outcome
         .repairs

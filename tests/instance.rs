@@ -17,7 +17,7 @@ use gawain::ltl::Formula;
 use gawain::oracle::nuxmv::Nuxmv;
 use gawain::oracle::process::Limits;
 use gawain::oracle::{Oracle, Verdict, Words};
-use gawain::search::{gate, Scored};
+use gawain::search::{gate, Report, Scored};
 
 const LIMITS: Limits = Limits {
     timeout: Duration::from_secs(120),
@@ -143,7 +143,15 @@ fn the_gate_drops_a_repair_true_at_the_start_only_with_init() {
         })
         .collect();
     let mut kept = |invariant: &Formula| -> Vec<String> {
-        let outcome = gate(&phi, &population, invariant, &mut oracle, LIMITS, LIMITS);
+        let outcome = gate(
+            &phi,
+            &population,
+            invariant,
+            &mut oracle,
+            LIMITS,
+            LIMITS,
+            Report::Weakenings,
+        );
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
         let mut kept: Vec<String> = (outcome.repairs.iter())
             .map(|r| r.formula.to_string())
