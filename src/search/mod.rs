@@ -527,25 +527,36 @@ pub fn vacuity<B: Backend>(
 /// Which of `n` candidates are maximal: no other candidate implies it,
 /// except an equivalent one that comes later. `ask` decides a batch of
 /// pairs (i, j), "candidate i implies candidate j", and an undecided pair
-/// reads as not implied. Every ordered pair goes in one batch.
-pub fn every_pair(n: usize, ask: impl FnOnce(&[(usize, usize)]) -> Vec<bool>) -> Vec<bool> {
-    let index: Vec<(usize, usize)> = (0..n)
-        .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
-        .collect();
-    let proved = if index.is_empty() {
-        Vec::new()
-    } else {
-        ask(&index)
-    };
-    let mut implies = vec![vec![false; n]; n];
-    for (&(i, j), proved) in index.iter().zip(proved) {
-        implies[i][j] = proved;
+/// reads as not implied.
+///
+/// The set grows one candidate at a time, and each candidate is compared
+/// with the current maximal set only, in both directions in one batch.
+/// That is at most 2·n·m pairs over n batches, for m the largest size the
+/// set reaches, against n(n − 1) pairs for every pair. A candidate that a
+/// member implies drops. Otherwise it joins and evicts the members it
+/// implies. With exact verdicts the result equals the all-pairs one, since
+/// implication is transitive.
+pub fn maximal(n: usize, mut ask: impl FnMut(&[(usize, usize)]) -> Vec<bool>) -> Vec<bool> {
+    let mut members: Vec<usize> = Vec::new();
+    for c in 0..n {
+        let pairs: Vec<(usize, usize)> = members.iter().flat_map(|&m| [(m, c), (c, m)]).collect();
+        let proved = if pairs.is_empty() {
+            Vec::new()
+        } else {
+            ask(&pairs)
+        };
+        if proved.chunks(2).any(|p| p[0]) {
+            continue;
+        }
+        let mut evicted = proved.chunks(2).map(|p| p[1]);
+        members.retain(|_| !evicted.next().unwrap_or(false));
+        members.push(c);
     }
-    // j is dropped when a strictly stronger candidate implies it, or an
-    // equivalent one that sorts before it.
-    (0..n)
-        .map(|j| !(0..n).any(|i| implies[i][j] && (i < j || !implies[j][i])))
-        .collect()
+    let mut kept = vec![false; n];
+    for m in members {
+        kept[m] = true;
+    }
+    kept
 }
 
 /// The output gate. From `population`, keeps the distinct candidates that M
@@ -553,8 +564,9 @@ pub fn every_pair(n: usize, ask: impl FnOnce(&[(usize, usize)]) -> Vec<bool>) ->
 /// Spot does not prove valid modulo
 /// the encoding `invariant` (one batch under `limits`; a candidate whose
 /// pair Spot cannot decide drops). Then it keeps only the maximal ones: a
-/// candidate implied by another survivor is dropped (one more batch, under
-/// `pruning`, since an undecided pair only keeps a candidate). Of two
+/// candidate implied by another survivor is dropped ([`maximal`], one batch
+/// per survivor under `pruning`, since an undecided pair only keeps a
+/// candidate). Of two
 /// equivalent survivors the one more similar to φ stays, then the smaller
 /// in formula order. "Not proved" never counts as proved. Last, it flags
 /// where each repair is [`vacuity`]-vacuous on M, through `oracle`, and
@@ -608,7 +620,7 @@ pub fn gate<B: Backend>(
         let class: Vec<usize> = (0..candidates.len())
             .filter(|&i| candidates[i].weakening == weakening)
             .collect();
-        let maximal = every_pair(class.len(), |pairs| {
+        let maximal = maximal(class.len(), |pairs| {
             gate.pruning_pairs += pairs.len();
             let pairs: Vec<(&Formula, &Formula)> = pairs
                 .iter()
@@ -667,6 +679,31 @@ mod tests {
     use super::*;
     use crate::ltl::tests::f;
     use crate::oracle::{Lasso, Valuation, Words};
+
+    #[test]
+    fn the_incremental_maximal_set_matches_every_pair() {
+        // Candidate i stands for the set of words sets[i], so i implies j
+        // when sets[i] ⊆ sets[j]. Few bits make ties and chains common.
+        for seed in 0..500 {
+            let mut rng = Rng::new(seed);
+            let n = rng.below(12);
+            let sets: Vec<u32> = (0..n).map(|_| rng.below(16) as u32).collect();
+            let implies = |i: usize, j: usize| sets[i] & !sets[j] == 0;
+            let every_pair: Vec<bool> = (0..n)
+                .map(|j| !(0..n).any(|i| i != j && implies(i, j) && (i < j || !implies(j, i))))
+                .collect();
+            let mut asked = 0;
+            let kept = maximal(n, |pairs| {
+                asked += pairs.len();
+                pairs.iter().map(|&(i, j)| implies(i, j)).collect()
+            });
+            assert_eq!(kept, every_pair, "seed {seed}, sets {sets:?}");
+            assert!(
+                asked <= n.saturating_sub(1) * n,
+                "seed {seed}: {asked} pairs"
+            );
+        }
+    }
 
     /// A model whose only run alternates `x` and `y` forever, so `x & y`
     /// never holds, as two values of one state variable never do.
