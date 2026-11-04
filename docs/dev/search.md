@@ -584,6 +584,30 @@ PEREDUR's repairs need not weaken the original specification, while the problem 
 
 On seed 1 of the evaluation sets (`repair-mode` at `a3ea492`, local machine), the gate saw a median of 23 holders on the 99 model runs and 16 on the 125 trace runs. The model runs reported 138 weakenings and 629 other repairs, a median of 1 and 6 per run. The trace runs reported 291 and 296, a median of 2 and 1. What the non-weakenings say about φ has not been measured. The rejection strength and the CEGIW comparison assume weakenings, and a drift measure would be needed first.
 
+### Drift
+
+The rejection strength assumes φ ⇒ φ', so it says nothing about the behaviour a non-weakening newly rejects. *Drift* measures that part, as `Counter::drifts` computes and `score --drift` prints. It reports three numbers per repair, all over the lasso count of the similarity (finite words under LTLf):
+
+- *share*, `count(φ & ¬φ') / count(φ)`, the fraction of φ's lassos that φ' rejects;
+- *kept*, the rejection strength over `¬φ & ¬φ'`, which stays sound when φ does not imply φ'.
+
+A log-scale drift, `log count(φ & ¬φ') / log count(φ)`, is printed too, but it cannot separate near-weakenings from the rest. Counts grow exponentially in the bound, so a share of 10⁻¹⁶ still scores about 0.9 on the log scale, and the median non-weakening on the models scores 0.90. The share is the measure to read.
+
+Every repair from the repair-mode runs above was scored (`bench/results/drift-repairs.csv`, 1,354 repairs, 3 failed counts on one LTLf counter instance). Every weakening scored a share of exactly 0, as it must. For the non-weakenings:
+
+| | Models | Traces, LTL | Traces, LTLf |
+|---|---|---|---|
+| Non-weakenings | 629 | 43 | 250 |
+| Share, median | 0.03 | < 10⁻³ | < 10⁻³ |
+| Share < 10⁻³ | 236 | 33 | 166 |
+| Share < 0.1 | 391 | 41 | 230 |
+| Share = 1 | 1 | 0 | 0 |
+| Kept, median | 0.95 | 0.76 | 0.95 |
+
+Most non-weakenings are near-weakenings. On the models 236 of 629 reject less than 0.1% of φ's lassos, and on the traces 199 of 293 do. A near-weakening is a repair with a share below 10⁻³. 48 of the 99 model runs reported one, and in 31 of them it kept more of φ's rejections than every weakening in the same run. 34 model runs reported no weakening at all, and 27 of those had a near-weakening. On the traces, 66 of 118 runs reported a near-weakening, 26 had one that kept more than every weakening, and 5 runs reported no weakening.
+
+So repair mode mostly finds properties close to φ that the weakening problem excludes. A share of 10⁻¹⁶ still means φ' rejects some behaviour φ allowed, and whether that behaviour matters is a question for the user that no count answers. Drift stays a reporting score, and the search does not use it.
+
 ## Incremental maximality
 
 The maximality step first asked Spot about every ordered pair of survivors, n(n − 1) pairs in one `ltlfilt` exec. Repair mode sends far more survivors to it, so the step now grows the maximal set incrementally (`search::maximal`). Each candidate is compared with the current maximal set only, and a candidate that a member implies never meets the rest. With exact verdicts the result is the same.

@@ -2,7 +2,7 @@
 //! the baselines in `bench/notes/baselines.md`: ⊤ and CEGIW's output.
 //!
 //! ```text
-//! score [--timeout SECS] < pairs.tsv
+//! score [--timeout SECS] [--finite] [--drift] < pairs.tsv
 //! ```
 //!
 //! Each input line is `φ<TAB>φ'`. Each output line, in input order, is
@@ -12,7 +12,10 @@
 //! (`Counter::rejections`), a reporting score the search does not use. The
 //! two counted scores are printed to 15 places, since near ⊤ they differ
 //! from ⊤'s by about 1e-10. A count that fails scores 0, as in the search,
-//! and the number of failed counts per φ goes to stderr. `--timeout` bounds each Spot and Ganak exec (default
+//! and the number of failed counts per φ goes to stderr. `--finite` counts
+//! finite words (LTLf) in place of lassos. `--drift` appends
+//! `kept<TAB>drift<TAB>share` from [`Counter::drifts`], `nan` where a count
+//! failed. `--timeout` bounds each Spot and Ganak exec (default
 //! 120 s). Lines that share φ share one counter, so its counts are cached.
 
 use std::collections::HashMap;
@@ -25,7 +28,7 @@ use gawain::ltl::Formula;
 use gawain::oracle::process::Limits;
 use gawain::oracle::Semantics;
 
-const USAGE: &str = "usage: score [--timeout SECS] < lines of φ<TAB>φ'";
+const USAGE: &str = "usage: score [--timeout SECS] [--finite] [--drift] < lines of φ<TAB>φ'";
 
 fn main() -> ExitCode {
     match run() {
@@ -39,9 +42,13 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let mut timeout = 120;
+    let mut semantics = Semantics::Infinite;
+    let mut drift = false;
     let mut given = std::env::args().skip(1);
     while let Some(flag) = given.next() {
         match flag.as_str() {
+            "--finite" => semantics = Semantics::Finite,
+            "--drift" => drift = true,
             "--timeout" => {
                 let value = given.next().ok_or("--timeout needs a value")?;
                 timeout = value.parse().map_err(|e| format!("--timeout: {e}"))?;
@@ -71,25 +78,35 @@ fn run() -> Result<(), String> {
     for (i, (phi, _)) in pairs.iter().enumerate() {
         by_phi.entry(phi).or_default().push(i);
     }
-    let mut scores = vec![(0.0, 0.0); pairs.len()];
+    let mut scores = vec![(0.0, 0.0, None); pairs.len()];
     for (phi, indices) in by_phi {
         let candidates: Vec<Formula> = indices.iter().map(|&i| pairs[i].1.clone()).collect();
-        let mut counter = Counter::new(phi, Semantics::Infinite, limits);
+        let mut counter = Counter::new(phi, semantics, limits);
         let semantic = counter.similarities(&candidates);
         let rejection = counter.rejections(&candidates);
+        let drifts = if drift {
+            counter.drifts(&candidates)
+        } else {
+            vec![None; candidates.len()]
+        };
         let failures = counter.counts().failures;
         if failures > 0 {
             eprintln!("score: {failures} counts failed against {phi}");
         }
-        for ((&i, s), r) in indices.iter().zip(semantic).zip(rejection) {
-            scores[i] = (s, r);
+        for (((&i, s), r), d) in indices.iter().zip(semantic).zip(rejection).zip(drifts) {
+            scores[i] = (s, r, d);
         }
     }
     let mut out = std::io::stdout().lock();
-    for ((phi, candidate), (semantic, rejection)) in pairs.iter().zip(scores) {
+    for ((phi, candidate), (semantic, rejection, d)) in pairs.iter().zip(scores) {
         let syntactic = candidate.syntactic_similarity(phi);
-        writeln!(out, "{semantic:.15}\t{syntactic:.6}\t{rejection:.15}")
+        write!(out, "{semantic:.15}\t{syntactic:.6}\t{rejection:.15}")
             .map_err(|e| e.to_string())?;
+        if drift {
+            let [kept, drift, share] = d.map_or([f64::NAN; 3], |d| [d.kept, d.drift, d.share]);
+            write!(out, "\t{kept:.15}\t{drift:.15}\t{share:.6e}").map_err(|e| e.to_string())?;
+        }
+        writeln!(out).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

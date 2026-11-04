@@ -11,7 +11,7 @@ mod common;
 use std::time::Duration;
 
 use common::{have, parse};
-use gawain::count::{similarity_from_logs, Counter, Side, BOUND};
+use gawain::count::{similarity_from_logs, Counter, Drift, Side, BOUND};
 use gawain::ltl::{Formula, UnaryOp};
 use gawain::oracle::process::Limits;
 use gawain::oracle::{implications, Semantics};
@@ -132,6 +132,42 @@ fn liveness_weakenings_score_between_phi_and_top() {
     assert!(1.0 > found[0], "{found:?}");
     assert!(found[0] > found[1], "{found:?}");
     assert!(found[1] > found[2], "{found:?}");
+}
+
+#[test]
+fn drift_is_zero_on_weakenings_and_one_when_phi_is_lost() {
+    if !have(
+        &["ltl2tgba", "ltlf2dfa"],
+        "drift_is_zero_on_weakenings_and_one_when_phi_is_lost",
+    ) {
+        return;
+    }
+    // φ = G a. Every lasso of G a starts with a, so !a rejects all of
+    // them, while the weakenings a and G F a reject none.
+    let candidates = [parse("a"), parse("G F a"), parse("!a")];
+    for semantics in [Semantics::Infinite, Semantics::Finite] {
+        let mut counter = Counter::new(&parse("G a"), semantics, LIMITS);
+        let rejections = counter.rejections(&candidates);
+        let drifts: Vec<Drift> = counter.drifts(&candidates).into_iter().flatten().collect();
+        assert_eq!(drifts.len(), 3, "{semantics:?}: a count failed");
+        for (d, r) in drifts.iter().zip(&rejections).take(2) {
+            assert_eq!((d.drift, d.share), (0.0, 0.0), "{semantics:?}");
+            assert!(
+                (d.kept - r).abs() < 1e-12,
+                "{semantics:?}: {d:?} against {r}"
+            );
+        }
+        assert_eq!(
+            (drifts[2].drift, drifts[2].share),
+            (1.0, 1.0),
+            "{semantics:?}"
+        );
+        assert!(
+            0.0 < drifts[2].kept && drifts[2].kept < 1.0,
+            "{semantics:?}: {:?}",
+            drifts[2]
+        );
+    }
 }
 
 #[test]
