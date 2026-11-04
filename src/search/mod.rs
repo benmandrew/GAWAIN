@@ -18,7 +18,7 @@ pub mod nsga2;
 mod operators;
 mod rng;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -524,33 +524,49 @@ pub fn vacuity<B: Backend>(
     found
 }
 
+/// Survivors that [`maximal`] takes per batch. One `ltlfilt` exec per
+/// survivor cost more than the pairs it saved on the model sets, while
+/// every pair at once spent seconds on slow LTLf pairs ("Incremental
+/// maximality" in `docs/dev/search.md`).
+pub const MAXIMAL_BATCH: usize = 8;
+
 /// Which of `n` candidates are maximal: no other candidate implies it,
 /// except an equivalent one that comes later. `ask` decides a batch of
 /// pairs (i, j), "candidate i implies candidate j", and an undecided pair
 /// reads as not implied.
 ///
-/// The set grows one candidate at a time, and each candidate is compared
-/// with the current maximal set only, in both directions in one batch.
-/// That is at most 2·n·m pairs over n batches, for m the largest size the
-/// set reaches, against n(n − 1) pairs for every pair. A candidate that a
-/// member implies drops. Otherwise it joins and evicts the members it
-/// implies. With exact verdicts the result equals the all-pairs one, since
-/// implication is transitive.
+/// The set grows [`MAXIMAL_BATCH`] candidates at a time. Each batch is
+/// compared with the current maximal set in both directions and with
+/// itself, in one call of `ask`, so later batches skip the pairs among
+/// candidates that have dropped. The batch then joins in order: a
+/// candidate that a member implies drops, and otherwise it joins and
+/// evicts the members it implies. With exact verdicts the result equals
+/// the all-pairs one, since implication is transitive.
 pub fn maximal(n: usize, mut ask: impl FnMut(&[(usize, usize)]) -> Vec<bool>) -> Vec<bool> {
     let mut members: Vec<usize> = Vec::new();
-    for c in 0..n {
-        let pairs: Vec<(usize, usize)> = members.iter().flat_map(|&m| [(m, c), (c, m)]).collect();
+    let mut start = 0;
+    while start < n {
+        let batch: Vec<usize> = (start..n.min(start + MAXIMAL_BATCH)).collect();
+        start += batch.len();
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for &c in &batch {
+            pairs.extend(members.iter().flat_map(|&m| [(m, c), (c, m)]));
+            pairs.extend(batch.iter().filter(|&&d| d != c).map(|&d| (d, c)));
+        }
         let proved = if pairs.is_empty() {
             Vec::new()
         } else {
             ask(&pairs)
         };
-        if proved.chunks(2).any(|p| p[0]) {
-            continue;
+        let implies: HashMap<(usize, usize), bool> = pairs.into_iter().zip(proved).collect();
+        let implies = |i: usize, j: usize| implies.get(&(i, j)).copied().unwrap_or(false);
+        for c in batch {
+            if members.iter().any(|&m| implies(m, c)) {
+                continue;
+            }
+            members.retain(|&m| !implies(c, m));
+            members.push(c);
         }
-        let mut evicted = proved.chunks(2).map(|p| p[1]);
-        members.retain(|_| !evicted.next().unwrap_or(false));
-        members.push(c);
     }
     let mut kept = vec![false; n];
     for m in members {
@@ -565,7 +581,7 @@ pub fn maximal(n: usize, mut ask: impl FnMut(&[(usize, usize)]) -> Vec<bool>) ->
 /// the encoding `invariant` (one batch under `limits`; a candidate whose
 /// pair Spot cannot decide drops). Then it keeps only the maximal ones: a
 /// candidate implied by another survivor is dropped ([`maximal`], one batch
-/// per survivor under `pruning`, since an undecided pair only keeps a
+/// per [`MAXIMAL_BATCH`] survivors under `pruning`, since an undecided pair only keeps a
 /// candidate). Of two
 /// equivalent survivors the one more similar to φ stays, then the smaller
 /// in formula order. "Not proved" never counts as proved. Last, it flags
@@ -686,15 +702,16 @@ mod tests {
         // when sets[i] ⊆ sets[j]. Few bits make ties and chains common.
         for seed in 0..500 {
             let mut rng = Rng::new(seed);
-            let n = rng.below(12);
+            let n = rng.below(30);
             let sets: Vec<u32> = (0..n).map(|_| rng.below(16) as u32).collect();
             let implies = |i: usize, j: usize| sets[i] & !sets[j] == 0;
             let every_pair: Vec<bool> = (0..n)
                 .map(|j| !(0..n).any(|i| i != j && implies(i, j) && (i < j || !implies(j, i))))
                 .collect();
-            let mut asked = 0;
+            let (mut asked, mut calls) = (0, 0);
             let kept = maximal(n, |pairs| {
                 asked += pairs.len();
+                calls += 1;
                 pairs.iter().map(|&(i, j)| implies(i, j)).collect()
             });
             assert_eq!(kept, every_pair, "seed {seed}, sets {sets:?}");

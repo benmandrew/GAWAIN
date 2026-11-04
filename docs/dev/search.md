@@ -578,6 +578,30 @@ Strength did not change on either set. The net subsumption share of the pooled m
 
 The filter costs one implication pair per holder per generation, in an exec the search already makes. It became the default on 2026-11-03. It answers the low repair counts in part only. Most of the gap between holders and repairs on the trace sets is subsumption among true weakenings, which the gate's maximality step removes by design.
 
+## Repair mode
+
+PEREDUR's repairs need not weaken the original specification, while the problem in `PLAN.md` asks for φ ⇒ φ'. *Repair mode* lets the gate report both: `search_bench --output any` (`Report::Any`) keeps any holder that is not valid modulo the invariant, and marks each repair with `"weakening"`, whether φ ⇒ φ' is proved. The default, `--output weakenings`, is unchanged. Maximality runs within the weakenings and within the rest separately. A holder that φ does not imply can imply a true weakening, and one shared maximal set would then drop that weakening from the output. The arm `repair` in `bench/graded_run.py` pairs repair mode with `--weakening ignore`, so that such holders keep status 1 in the search and reach the gate.
+
+On seed 1 of the evaluation sets (`repair-mode` at `a3ea492`, local machine), the gate saw a median of 23 holders on the 99 model runs and 16 on the 125 trace runs. The model runs reported 138 weakenings and 629 other repairs, a median of 1 and 6 per run. The trace runs reported 291 and 296, a median of 2 and 1. What the non-weakenings say about φ has not been measured. The rejection strength and the CEGIW comparison assume weakenings, and a drift measure would be needed first.
+
+## Incremental maximality
+
+The maximality step first asked Spot about every ordered pair of survivors, n(n − 1) pairs in one `ltlfilt` exec. Repair mode sends far more survivors to it, so the step now grows the maximal set incrementally (`search::maximal`). Each candidate is compared with the current maximal set only, and a candidate that a member implies never meets the rest. With exact verdicts the result is the same.
+
+The first incremental version made one exec per survivor. On the repair-mode runs above, against every pair (the same seeds and populations, so only the gate differs):
+
+| | Models, every pair | Models, per survivor | Traces, every pair | Traces, per survivor |
+|---|---|---|---|---|
+| Pairs, total | 40,152 | 16,732 | 25,730 | 9,306 |
+| Pairs, median per run | 380 | 126 | 182 | 48 |
+| Gate wall, median | 0.76 s | 1.05 s | 0.12 s | 0.30 s |
+| Gate wall, total | 318 s | 360 s | 408 s | 248 s |
+| Slowest gate | 123 s | 124 s | 192 s | 107 s |
+
+Neither won outright. LTL pairs are cheap, so on the models the extra execs cost more than the pairs saved, and only 1 of 99 runs was faster. A few `ltlf-learning` runs had LTLf pairs that took seconds each, and there skipping pairs halved the slowest gates. The two agreed on 98 of 99 model runs and 122 of 125 trace runs. The three trace runs that differ had Spot batches fail in the gate, so undecided pairs led to different picks. The model run that differs, BEEM lamport 6-4, reported no gate errors, and the cause was not found.
+
+The version kept takes `MAXIMAL_BATCH` = 8 survivors per exec. Each batch is compared with the maximal set in both directions and with itself, and then joins in order. That cuts the execs by about 8 and still skips the pairs among candidates that have dropped. It has not been measured against the other two.
+
 ## Left out of PEREDUR
 
 | PEREDUR piece | Why it is not here |
