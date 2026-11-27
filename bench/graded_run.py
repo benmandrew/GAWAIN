@@ -40,8 +40,8 @@ arms of docs/dev/order-search.md, and `mutation-climb`, the random-mutation
 baseline with the climb, to pair with `tuned-climb`, and `tuned-abstract`,
 `tuned` with the localisation abstraction in front of the explicit back end
 (same verdicts, so it measures wall time only; "Localisation abstraction"
-in docs/dev/oracle.md), with `tuned-support` and `tuned-support-refined`
-for its other policies, and `tuned-log`, `tuned` writing each back-end
+in docs/dev/oracle.md), with `tuned-support`, `tuned-support-refined` and
+`tuned-ladder` for its other policies, and `tuned-log`, `tuned` writing each back-end
 query to <run>.queries for examples/abstraction_replay.rs; see ARMS. The `random` and
 `states` arms of the ablation ran from commit `ddd9648` (tag `archive/graded-arms`),
 whose code was removed; see "Graded status" in `docs/dev/search.md`.
@@ -146,6 +146,7 @@ ARMS = {
     'tuned-abstract': TUNED + ['--abstraction', 'on'],
     'tuned-support': TUNED + ['--abstraction', 'support'],
     'tuned-support-refined': TUNED + ['--abstraction', 'support-refined'],
+    'tuned-ladder': TUNED + ['--abstraction', 'ladder'],
     # `tuned` writing every back-end query to <run>.queries, for
     # examples/abstraction_replay.rs.
     'tuned-log': TUNED + ['--log-queries', '{log}'],

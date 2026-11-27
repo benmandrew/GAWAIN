@@ -72,6 +72,7 @@ fn main() {
         ("shared", Policy::Shared),
         ("support", Policy::Support),
         ("support-refined", Policy::SupportRefined),
+        ("ladder", Policy::Ladder),
     ] {
         let mut best = Duration::MAX;
         let mut counts = None;

@@ -14,7 +14,7 @@
 //!     [--crossover-rate R] [--monotone-share R]
 //!     [--monotone-direction both|weaken|gated] [--rules peredur|ordered]
 //!     [--demotion off|on] [--climb off|on]
-//!     [--abstraction off|on|shared|support|support-refined] [--log-queries PATH]
+//!     [--abstraction off|on|shared|support|support-refined|ladder] [--log-queries PATH]
 //! ```
 //!
 //! - `nuxmv`: `--model` is an SMV file, `--atoms` its DEFINEs and `--ltl`
@@ -93,7 +93,7 @@ use gawain::search::{
     Status, Steering,
 };
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--degenerate skip|search] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--weakening ignore|demote] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--abstraction off|on|shared|support|support-refined] [--log-queries PATH]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--degenerate skip|search] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--weakening ignore|demote] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--abstraction off|on|shared|support|support-refined|ladder] [--log-queries PATH]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -247,10 +247,11 @@ fn parse_args() -> Result<Args, String> {
                     "on" | "shared" => Some(Policy::Shared),
                     "support" => Some(Policy::Support),
                     "support-refined" => Some(Policy::SupportRefined),
+                    "ladder" => Some(Policy::Ladder),
                     _ => {
                         return Err(format!(
-                            "--abstraction {value}: off, on, shared, support or support-refined"
-                        ))
+                    "--abstraction {value}: off, on, shared, support, support-refined or ladder"
+                ))
                     }
                 }
             }

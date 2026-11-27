@@ -111,7 +111,12 @@ fn agree(test: &str, dir: &str, problems: &[u32]) -> Option<(usize, usize)> {
         // The back end's verdicts are Explicit's, lasso for lasso: one back
         // end per policy and property, started from its atoms, then one that
         // starts with every component chaos and checks every formula in turn.
-        for policy in [Policy::Shared, Policy::Support, Policy::SupportRefined] {
+        for policy in [
+            Policy::Shared,
+            Policy::Support,
+            Policy::SupportRefined,
+            Policy::Ladder,
+        ] {
             for (group, verdicts) in groups.iter().zip(&expected) {
                 let model = Model::parse(&source).unwrap();
                 let atoms = group[0].atoms();
@@ -156,7 +161,7 @@ fn rers_2016_abstraction_keeps_the_verdicts() {
         "2016/ParallelRERS2016_version2/ParallelRERS2016_version2",
         &[101, 102, 103, 104],
     );
-    assert!(compared.is_none_or(|(pairs, verdicts)| pairs > 0 && verdicts == 4 * 4 * 80));
+    assert!(compared.is_none_or(|(pairs, verdicts)| pairs > 0 && verdicts == 5 * 4 * 80));
 }
 
 /// 2018 problem 101 passes messages along chains of components.
@@ -167,5 +172,5 @@ fn rers_2018_abstraction_keeps_the_verdicts() {
         "2018/ParallelLtlRers2018WithPml/ParallelLtlRers2018WithPml",
         &[101],
     );
-    assert!(compared.is_none_or(|(pairs, verdicts)| pairs > 0 && verdicts == 4 * 4 * 20));
+    assert!(compared.is_none_or(|(pairs, verdicts)| pairs > 0 && verdicts == 5 * 4 * 20));
 }

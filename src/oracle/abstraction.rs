@@ -44,6 +44,11 @@ pub enum Policy {
     /// As [`Policy::Support`], but each support's kept set grows by one
     /// component on a spurious counterexample, apart from the others.
     SupportRefined,
+    /// As [`Policy::Support`], but when an M̂ fails, the same query climbs
+    /// to the next kept set ([`Model::nearest_chaos`]) until an M̂ proves it
+    /// or the next M̂ is too large, and only then checks M. No query's kept
+    /// set changes for later queries.
+    Ladder,
 }
 
 /// What the abstraction did over the queries so far.
@@ -187,6 +192,9 @@ impl Abstraction {
     /// Decides `formula`, given the automaton of its negation.
     pub fn decide(&mut self, formula: &Formula, negation: &Automaton) -> Verdict {
         let (support, kept) = self.kept_for(formula);
+        if self.policy == Policy::Ladder {
+            return self.climb(kept, negation);
+        }
         self.explore(&kept);
         let Some(Some(abstraction)) = self.explored.get(&kept) else {
             return verdict(&self.concrete, negation);
@@ -216,6 +224,30 @@ impl Abstraction {
             }
         }
         concrete
+    }
+}
+
+impl Abstraction {
+    /// [`Policy::Ladder`]: tries `kept` and each larger kept set in turn.
+    fn climb(&mut self, mut kept: Vec<bool>, negation: &Automaton) -> Verdict {
+        loop {
+            self.explore(&kept);
+            let Some(Some(abstraction)) = self.explored.get(&kept) else {
+                return verdict(&self.concrete, negation);
+            };
+            let started = Instant::now();
+            let on_abstraction = verdict(abstraction, negation);
+            self.counts.abstract_time += started.elapsed();
+            self.counts.abstract_checks += 1;
+            if on_abstraction == Verdict::Holds {
+                self.counts.abstract_proofs += 1;
+                return Verdict::Holds;
+            }
+            let Some(next) = self.model.nearest_chaos(&kept) else {
+                return verdict(&self.concrete, negation);
+            };
+            kept[next] = true;
+        }
     }
 }
 
