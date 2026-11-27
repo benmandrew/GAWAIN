@@ -64,7 +64,7 @@ impl Backend for Explicit {
 
 /// Spot's automaton for `!(formula)`, from one `ltl2tgba -H` exec under
 /// `limits`, or the reason there is none.
-pub(crate) fn negation(formula: &Formula, limits: Limits) -> Result<Automaton, String> {
+pub fn negation(formula: &Formula, limits: Limits) -> Result<Automaton, String> {
     let negated = format!("!({formula})\n");
     let mut command = Command::new("ltl2tgba");
     command.arg("-H");
@@ -80,7 +80,7 @@ pub(crate) fn negation(formula: &Formula, limits: Limits) -> Result<Automaton, S
 
 /// Whether `kripke` satisfies the formula whose negation `automaton`
 /// accepts: `Fails` with a run the automaton accepts, else `Holds`.
-pub(crate) fn verdict(kripke: &Kripke, automaton: &Automaton) -> Verdict {
+pub fn verdict(kripke: &Kripke, automaton: &Automaton) -> Verdict {
     match accepting_run(kripke, automaton) {
         Some(lasso) => Verdict::Fails(lasso),
         None => Verdict::Holds,

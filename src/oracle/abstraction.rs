@@ -6,62 +6,100 @@
 //! Each query translates ¬φ' once and checks the product with M̂ first. An
 //! empty product proves M ⊨ φ'. Otherwise the concrete product decides, as
 //! [`Explicit`](super::explicit::Explicit) does, and a concrete failure is
-//! returned with its own lasso. When M̂ fails and M holds, M̂'s
-//! counterexample was spurious, and one more component is kept and M̂
-//! rebuilt. The verdicts therefore equal those of `Explicit` on every
-//! query, so a seeded search takes the same course with or without this
-//! back end. See "Localisation abstraction" in `docs/dev/oracle.md`.
+//! returned with its own lasso. The verdicts therefore equal those of
+//! `Explicit` on every query, so a seeded search takes the same course with
+//! or without this back end.
+//!
+//! A [`Policy`] chooses which M̂ a query meets and whether a spurious
+//! counterexample (M̂ fails, M holds) keeps one more component. Every M̂
+//! explored is kept, keyed by its kept set, so no kept set is explored
+//! twice. An M̂ with more than [`MAX_SHARE`] of M's states is not used, since
+//! its product costs about as much as M's. See "Localisation abstraction"
+//! in `docs/dev/oracle.md`.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::explicit::{negation, verdict};
+use super::hoa::Automaton;
 use super::process::Limits;
 use super::{Backend, Verdict};
 use crate::kripke::Kripke;
 use crate::ltl::Formula;
 use crate::rers::{Error, Model};
 
-/// What the abstraction did over a run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AbstractionCounts {
-    /// Queries that M̂ proved, with no concrete product.
-    pub abstract_proofs: u64,
-    /// Spurious counterexamples, each of which kept one more component.
-    pub refinements: u64,
-    /// Time spent in products with M̂ and in building it.
-    pub abstract_time: Duration,
-    /// The number of states of the latest M̂.
-    pub abstract_states: usize,
+/// The largest M̂, as a share of M's states, that a query is checked on.
+pub const MAX_SHARE: f64 = 0.5;
+
+/// Which abstraction each query meets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy {
+    /// One kept set for every query, started from the components that
+    /// record φ's atoms and grown by one component on each spurious
+    /// counterexample.
+    Shared,
+    /// For each query, the components that record the query's own atoms,
+    /// with no refinement.
+    Support,
+    /// As [`Policy::Support`], but each support's kept set grows by one
+    /// component on a spurious counterexample, apart from the others.
+    SupportRefined,
 }
 
-/// A [`Backend`] for a RERS model that tries a localisation abstraction
-/// before the concrete structure.
+/// What the abstraction did over the queries so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AbstractionCounts {
+    /// Queries that M̂ proved, so M was not checked.
+    pub abstract_proofs: u64,
+    /// Queries checked on some M̂.
+    pub abstract_checks: u64,
+    /// Spurious counterexamples that kept one more component.
+    pub refinements: u64,
+    /// Kept sets explored.
+    pub abstractions: u64,
+    /// Time in M̂ products and explorations.
+    pub abstract_time: Duration,
+    /// The states of the largest M̂ explored.
+    pub abstract_states: usize,
+    /// The components kept in the largest kept set used.
+    pub kept_components: usize,
+}
+
+/// The explicit back end with a localisation abstraction in front.
 pub struct Abstraction {
     model: Model,
     concrete: Kripke,
-    kept: Vec<bool>,
-    /// M̂, or `None` once every component is kept, when M̂ is M.
-    abstraction: Option<Kripke>,
+    policy: Policy,
+    /// The kept set of [`Policy::Shared`].
+    shared: Vec<bool>,
+    /// The kept set of each support under [`Policy::SupportRefined`].
+    refined: HashMap<Vec<bool>, Vec<bool>>,
+    /// Each kept set explored, with its M̂, or `None` when it is not used.
+    explored: HashMap<Vec<bool>, Option<Kripke>>,
+    /// The largest M̂ used, as a share of M's states.
+    max_share: f64,
     limits: Limits,
     counts: AbstractionCounts,
 }
 
 impl Abstraction {
-    /// A back end for `model`, whose explored structure is `concrete`,
-    /// that starts by keeping the components that record an action tested
-    /// by one of `atoms`, the atoms of the original φ. `limits` apply to
-    /// each `ltl2tgba` call.
+    /// A back end over `model` and its explored structure `concrete`,
+    /// whose [`Policy::Shared`] kept set starts from the components that
+    /// record `atoms` (the atoms of φ).
     pub fn new<'a>(
         model: Model,
         concrete: Kripke,
         atoms: impl IntoIterator<Item = &'a str>,
+        policy: Policy,
         limits: Limits,
     ) -> Result<Self, Error> {
         let kept = model.recorders(atoms);
-        Abstraction::keeping(model, concrete, kept, limits)
+        let mut backend = Abstraction::keeping(model, concrete, kept, limits)?;
+        backend.policy = policy;
+        Ok(backend)
     }
 
-    /// A back end that starts by keeping the components marked in `kept`.
+    /// A [`Policy::Shared`] back end whose kept set starts as `kept`.
     pub fn keeping(
         model: Model,
         concrete: Kripke,
@@ -71,13 +109,28 @@ impl Abstraction {
         let mut backend = Abstraction {
             model,
             concrete,
-            kept,
-            abstraction: None,
+            policy: Policy::Shared,
+            shared: kept.clone(),
+            refined: HashMap::new(),
+            explored: HashMap::new(),
+            max_share: MAX_SHARE,
             limits,
             counts: AbstractionCounts::default(),
         };
-        backend.rebuild()?;
+        backend.explore(&kept);
         Ok(backend)
+    }
+
+    /// The same back end, using an M̂ of up to `share` of M's states in
+    /// place of [`MAX_SHARE`]. Its first M̂ is explored again under the new
+    /// limit.
+    pub fn with_max_share(mut self, share: f64) -> Self {
+        self.max_share = share;
+        self.explored.clear();
+        self.counts = AbstractionCounts::default();
+        let kept = self.shared.clone();
+        self.explore(&kept);
+        self
     }
 
     /// The counts so far.
@@ -85,56 +138,93 @@ impl Abstraction {
         self.counts
     }
 
-    /// Which components M̂ keeps now.
+    /// The kept set of [`Policy::Shared`].
     pub fn kept(&self) -> &[bool] {
-        &self.kept
+        &self.shared
     }
 
-    /// Builds M̂ for the current `kept`, or drops it when every component
-    /// is kept.
-    fn rebuild(&mut self) -> Result<(), Error> {
+    /// The number of components of the model.
+    pub fn components(&self) -> usize {
+        self.shared.len()
+    }
+
+    /// Explores `kept` unless it has been, and records it.
+    fn explore(&mut self, kept: &[bool]) {
+        if self.explored.contains_key(kept) {
+            return;
+        }
         let started = Instant::now();
-        self.abstraction = match self.kept.contains(&false) {
-            true => Some(self.model.explore_abstract(&self.kept)?),
+        let limit = self.max_share * self.concrete.state_count() as f64;
+        let abstraction = match kept.contains(&false) {
+            true => self.model.explore_abstract(kept).ok(),
             false => None,
         };
-        self.counts.abstract_states = (self.abstraction.as_ref())
-            .unwrap_or(&self.concrete)
-            .state_count();
+        let abstraction = abstraction.filter(|a| a.state_count() as f64 <= limit);
+        if let Some(a) = &abstraction {
+            self.counts.abstractions += 1;
+            self.counts.abstract_states = self.counts.abstract_states.max(a.state_count());
+            let n = kept.iter().filter(|&&k| k).count();
+            self.counts.kept_components = self.counts.kept_components.max(n);
+        }
+        self.explored.insert(kept.to_vec(), abstraction);
         self.counts.abstract_time += started.elapsed();
-        Ok(())
+    }
+
+    /// The support of `formula` and the kept set it meets under the policy.
+    fn kept_for(&self, formula: &Formula) -> (Vec<bool>, Vec<bool>) {
+        if self.policy == Policy::Shared {
+            return (Vec::new(), self.shared.clone());
+        }
+        let atoms = formula.atoms();
+        let support = self.model.recorders(atoms.iter().map(|a| &**a));
+        let kept = match self.policy {
+            Policy::SupportRefined => self.refined.get(&support).unwrap_or(&support).clone(),
+            _ => support.clone(),
+        };
+        (support, kept)
+    }
+
+    /// Decides `formula`, given the automaton of its negation.
+    pub fn decide(&mut self, formula: &Formula, negation: &Automaton) -> Verdict {
+        let (support, kept) = self.kept_for(formula);
+        self.explore(&kept);
+        let Some(Some(abstraction)) = self.explored.get(&kept) else {
+            return verdict(&self.concrete, negation);
+        };
+        let started = Instant::now();
+        let on_abstraction = verdict(abstraction, negation);
+        self.counts.abstract_time += started.elapsed();
+        self.counts.abstract_checks += 1;
+        if on_abstraction == Verdict::Holds {
+            self.counts.abstract_proofs += 1;
+            return Verdict::Holds;
+        }
+        let concrete = verdict(&self.concrete, negation);
+        if concrete == Verdict::Holds && self.policy != Policy::Support {
+            // M̂'s counterexample is spurious: keep one more component.
+            if let Some(next) = self.model.nearest_chaos(&kept) {
+                let mut grown = kept;
+                grown[next] = true;
+                self.counts.refinements += 1;
+                self.explore(&grown);
+                match self.policy {
+                    Policy::Shared => self.shared = grown,
+                    _ => {
+                        self.refined.insert(support, grown);
+                    }
+                }
+            }
+        }
+        concrete
     }
 }
 
 impl Backend for Abstraction {
     fn check(&mut self, formula: &Formula) -> Verdict {
-        let automaton = match negation(formula, self.limits) {
-            Ok(automaton) => automaton,
-            Err(reason) => return Verdict::Unknown(reason),
-        };
-        let Some(abstraction) = &self.abstraction else {
-            return verdict(&self.concrete, &automaton);
-        };
-        let started = Instant::now();
-        let on_abstraction = verdict(abstraction, &automaton);
-        self.counts.abstract_time += started.elapsed();
-        if on_abstraction == Verdict::Holds {
-            self.counts.abstract_proofs += 1;
-            return Verdict::Holds;
+        match negation(formula, self.limits) {
+            Ok(automaton) => self.decide(formula, &automaton),
+            Err(reason) => Verdict::Unknown(reason),
         }
-        let concrete = verdict(&self.concrete, &automaton);
-        if concrete == Verdict::Holds {
-            // M̂'s counterexample is spurious: keep one more component.
-            if let Some(next) = self.model.nearest_chaos(&self.kept) {
-                self.kept[next] = true;
-                self.counts.refinements += 1;
-                if self.rebuild().is_err() {
-                    // M̂ no longer explores; carry on with M alone.
-                    self.abstraction = None;
-                }
-            }
-        }
-        concrete
     }
 }
 
@@ -227,7 +317,15 @@ active proctype Proc2()
             timeout: Duration::from_secs(10),
             memory_bytes: 1 << 30,
         };
-        Abstraction::new(model, concrete, atoms.iter().copied(), limits).unwrap()
+        Abstraction::new(
+            model,
+            concrete,
+            atoms.iter().copied(),
+            Policy::Shared,
+            limits,
+        )
+        .unwrap()
+        .with_max_share(1.0)
     }
 
     #[test]

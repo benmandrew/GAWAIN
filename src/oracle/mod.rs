@@ -8,6 +8,7 @@
 pub mod abstraction;
 pub mod explicit;
 pub(crate) mod hoa;
+pub use hoa::Automaton;
 mod implication;
 mod lasso;
 pub mod nuxmv;

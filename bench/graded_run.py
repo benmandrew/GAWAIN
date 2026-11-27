@@ -40,7 +40,9 @@ arms of docs/dev/order-search.md, and `mutation-climb`, the random-mutation
 baseline with the climb, to pair with `tuned-climb`, and `tuned-abstract`,
 `tuned` with the localisation abstraction in front of the explicit back end
 (same verdicts, so it measures wall time only; "Localisation abstraction"
-in docs/dev/oracle.md); see ARMS. The `random` and
+in docs/dev/oracle.md), with `tuned-support` and `tuned-support-refined`
+for its other policies, and `tuned-log`, `tuned` writing each back-end
+query to <run>.queries for examples/abstraction_replay.rs; see ARMS. The `random` and
 `states` arms of the ablation ran from commit `ddd9648` (tag `archive/graded-arms`),
 whose code was removed; see "Graded status" in `docs/dev/search.md`.
 
@@ -142,6 +144,11 @@ ARMS = {
     # `tuned` with the localisation abstraction, for the explicit RERS
     # instances only: it gives the same verdicts, so only times change.
     'tuned-abstract': TUNED + ['--abstraction', 'on'],
+    'tuned-support': TUNED + ['--abstraction', 'support'],
+    'tuned-support-refined': TUNED + ['--abstraction', 'support-refined'],
+    # `tuned` writing every back-end query to <run>.queries, for
+    # examples/abstraction_replay.rs.
+    'tuned-log': TUNED + ['--log-queries', '{log}'],
 }
 
 
@@ -171,7 +178,8 @@ def run(job, d, out, budget, binary, prefix, limit):
         return 'skip'
     args = [binary, '--backend', row['backend'], '--model', str(d / row['model']),
             '--seed', str(seed), '--generations', budget[0], '--population', budget[1],
-            '--timeout', '120', '--memory-mb', '4096'] + ARMS[arm]
+            '--timeout', '120', '--memory-mb', '4096']
+    args += [a.replace('{log}', str(out / f'{base}.queries')) for a in ARMS[arm]]
     for flag, key in (('--atoms', 'atoms'), ('--ltl', 'phi'), ('--property', 'property')):
         if row[key]:
             args += [flag, row[key]]

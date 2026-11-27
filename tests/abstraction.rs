@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use gawain::ltl::Formula;
-use gawain::oracle::abstraction::Abstraction;
+use gawain::oracle::abstraction::{Abstraction, Policy};
 use gawain::oracle::explicit::Explicit;
 use gawain::oracle::process::Limits;
 use gawain::oracle::{Backend, Verdict};
@@ -109,24 +109,29 @@ fn agree(test: &str, dir: &str, problems: &[u32]) -> Option<(usize, usize)> {
         }
 
         // The back end's verdicts are Explicit's, lasso for lasso: one back
-        // end per property, started from its atoms, then one that starts
-        // with every component chaos and checks every formula in turn.
-        for (group, verdicts) in groups.iter().zip(&expected) {
-            let model = Model::parse(&source).unwrap();
-            let atoms = group[0].atoms();
-            let mut backend =
-                Abstraction::new(model, concrete.clone(), atoms.iter().map(|a| &**a), LIMITS)
-                    .unwrap();
-            for (f, verdict) in group.iter().zip(verdicts) {
-                assert_eq!(&backend.check(f), verdict, "{problem} {f}");
+        // end per policy and property, started from its atoms, then one that
+        // starts with every component chaos and checks every formula in turn.
+        for policy in [Policy::Shared, Policy::Support, Policy::SupportRefined] {
+            for (group, verdicts) in groups.iter().zip(&expected) {
+                let model = Model::parse(&source).unwrap();
+                let atoms = group[0].atoms();
+                let used = atoms.iter().map(|a| &**a);
+                let mut backend = Abstraction::new(model, concrete.clone(), used, policy, LIMITS)
+                    .unwrap()
+                    .with_max_share(1.0);
+                for (f, verdict) in group.iter().zip(verdicts) {
+                    assert_eq!(&backend.check(f), verdict, "{problem} {policy:?} {f}");
+                }
+                let counts = backend.counts();
+                proofs += counts.abstract_proofs;
+                refinements += counts.refinements;
+                compared += group.len();
             }
-            let counts = backend.counts();
-            proofs += counts.abstract_proofs;
-            refinements += counts.refinements;
-            compared += group.len();
         }
         let model = Model::parse(&source).unwrap();
-        let mut backend = Abstraction::keeping(model, concrete, vec![false; n], LIMITS).unwrap();
+        let mut backend = Abstraction::keeping(model, concrete, vec![false; n], LIMITS)
+            .unwrap()
+            .with_max_share(1.0);
         for (group, verdicts) in groups.iter().zip(&expected) {
             for (f, verdict) in group.iter().zip(verdicts) {
                 assert_eq!(&backend.check(f), verdict, "{problem} {f}");
@@ -151,7 +156,7 @@ fn rers_2016_abstraction_keeps_the_verdicts() {
         "2016/ParallelRERS2016_version2/ParallelRERS2016_version2",
         &[101, 102, 103, 104],
     );
-    assert!(compared.is_none_or(|(pairs, verdicts)| pairs > 0 && verdicts == 2 * 4 * 80));
+    assert!(compared.is_none_or(|(pairs, verdicts)| pairs > 0 && verdicts == 4 * 4 * 80));
 }
 
 /// 2018 problem 101 passes messages along chains of components.
@@ -162,5 +167,5 @@ fn rers_2018_abstraction_keeps_the_verdicts() {
         "2018/ParallelLtlRers2018WithPml/ParallelLtlRers2018WithPml",
         &[101],
     );
-    assert!(compared.is_none_or(|(pairs, verdicts)| pairs > 0 && verdicts == 2 * 4 * 20));
+    assert!(compared.is_none_or(|(pairs, verdicts)| pairs > 0 && verdicts == 4 * 4 * 20));
 }
