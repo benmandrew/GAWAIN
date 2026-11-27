@@ -55,23 +55,35 @@ impl Explicit {
 
 impl Backend for Explicit {
     fn check(&mut self, formula: &Formula) -> Verdict {
-        let negated = format!("!({formula})\n");
-        let mut command = Command::new("ltl2tgba");
-        command.arg("-H");
-        let output = match process::run(&mut command, &negated, self.limits) {
-            Ok(output) => output,
-            Err(error) => return Verdict::Unknown(format!("ltl2tgba: {error}")),
-        };
-        if !output.status.success() {
-            return Verdict::Unknown(format!("ltl2tgba: {}", output.stderr.trim()));
+        match negation(formula, self.limits) {
+            Ok(automaton) => verdict(&self.kripke, &automaton),
+            Err(reason) => Verdict::Unknown(reason),
         }
-        match hoa::parse(&output.stdout) {
-            Ok(automaton) => match accepting_run(&self.kripke, &automaton) {
-                Some(lasso) => Verdict::Fails(lasso),
-                None => Verdict::Holds,
-            },
-            Err(reason) => Verdict::Unknown(format!("ltl2tgba output: {reason}")),
-        }
+    }
+}
+
+/// Spot's automaton for `!(formula)`, from one `ltl2tgba -H` exec under
+/// `limits`, or the reason there is none.
+pub(crate) fn negation(formula: &Formula, limits: Limits) -> Result<Automaton, String> {
+    let negated = format!("!({formula})\n");
+    let mut command = Command::new("ltl2tgba");
+    command.arg("-H");
+    let output = match process::run(&mut command, &negated, limits) {
+        Ok(output) => output,
+        Err(error) => return Err(format!("ltl2tgba: {error}")),
+    };
+    if !output.status.success() {
+        return Err(format!("ltl2tgba: {}", output.stderr.trim()));
+    }
+    hoa::parse(&output.stdout).map_err(|reason| format!("ltl2tgba output: {reason}"))
+}
+
+/// Whether `kripke` satisfies the formula whose negation `automaton`
+/// accepts: `Fails` with a run the automaton accepts, else `Holds`.
+pub(crate) fn verdict(kripke: &Kripke, automaton: &Automaton) -> Verdict {
+    match accepting_run(kripke, automaton) {
+        Some(lasso) => Verdict::Fails(lasso),
+        None => Verdict::Holds,
     }
 }
 

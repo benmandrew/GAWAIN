@@ -13,7 +13,7 @@
 //!     [--semantic accepted|rejected] [--weakening ignore|demote]
 //!     [--crossover-rate R] [--monotone-share R]
 //!     [--monotone-direction both|weaken|gated] [--rules peredur|ordered]
-//!     [--demotion off|on] [--climb off|on]
+//!     [--demotion off|on] [--climb off|on] [--abstraction off|on]
 //! ```
 //!
 //! - `nuxmv`: `--model` is an SMV file, `--atoms` its DEFINEs and `--ltl`
@@ -56,7 +56,10 @@
 //! default `peredur` set. `--demotion on` moves a strictly implied holder
 //! one front down at selection ([`Params::demotion`]), and `--climb on`
 //! climbs each repair through proved strengthenings before the gate's last
-//! maximality step ([`gate_climbed`]); both are off by default. The JSON line holds the instance class, the repairs with
+//! maximality step ([`gate_climbed`]); both are off by default.
+//! `--abstraction on`, for `explicit` only, puts a localisation
+//! abstraction in front of the structure ([`Abstraction`]), which keeps
+//! every verdict and adds its counts to the JSON line. The JSON line holds the instance class, the repairs with
 //! their simplified forms and similarities, the search that ran, the candidates it bred and
 //! scored, and the counters of the oracle, the counter and the
 //! grader. It is read by `bench/graded_stats.py`.
@@ -71,6 +74,7 @@ use gawain::count::{Counter, Side};
 use gawain::instance::{classify, initial, Instance};
 use gawain::ltl::{BinaryOp, Formula};
 use gawain::mcc::{properties, Net};
+use gawain::oracle::abstraction::Abstraction;
 use gawain::oracle::explicit::Explicit;
 use gawain::oracle::nuxmv::{exclusive_groups, Nuxmv};
 use gawain::oracle::process::Limits;
@@ -84,7 +88,7 @@ use gawain::search::{
     Status, Steering,
 };
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--degenerate skip|search] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--weakening ignore|demote] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--degenerate skip|search] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--weakening ignore|demote] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--abstraction off|on]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -125,6 +129,7 @@ struct Args {
     rules: RuleSet,
     demotion: bool,
     climb: bool,
+    abstraction: bool,
     weakening: bool,
 }
 
@@ -230,16 +235,16 @@ fn parse_args() -> Result<Args, String> {
                     }
                 }
             }
-            "--demotion" | "--climb" => {
+            "--demotion" | "--climb" | "--abstraction" => {
                 let on = match value.as_str() {
                     "on" => true,
                     "off" => false,
                     _ => return Err(format!("{flag} {value}: off or on")),
                 };
-                if flag == "--demotion" {
-                    args.demotion = on;
-                } else {
-                    args.climb = on;
+                match flag.as_str() {
+                    "--demotion" => args.demotion = on,
+                    "--climb" => args.climb = on,
+                    _ => args.abstraction = on,
                 }
             }
             "--rules" => {
@@ -269,6 +274,12 @@ fn parse_args() -> Result<Args, String> {
     if args.model.is_empty() || args.population == 0 || args.status.is_none() {
         return Err("--model, --population and --status are required".into());
     }
+    if args.abstraction && args.backend != "explicit" {
+        return Err(format!(
+            "--abstraction on needs --backend explicit, not {}",
+            args.backend
+        ));
+    }
     Ok(args)
 }
 
@@ -296,7 +307,7 @@ fn run() -> Result<(), String> {
             let phi = need_phi()?;
             let groups = exclusive_groups(&read(&args.model)?);
             let backend = Nuxmv::new(&args.model, &args.atoms, limits);
-            search_on(&args, backend, phi, &args.atoms, groups, start)
+            search_on(&args, backend, phi, &args.atoms, groups, start, |_, _| {})
         }
         "explicit" => {
             let phi = need_phi()?;
@@ -304,13 +315,35 @@ fn run() -> Result<(), String> {
             let kripke = model.explore().map_err(|e| e.to_string())?;
             let atoms: Vec<String> = kripke.atoms().iter().map(|a| a.to_string()).collect();
             let groups = vec![kripke.atoms().to_vec()];
-            let backend = Explicit::new(kripke, limits);
-            search_on(&args, backend, phi, &atoms, groups, start)
+            if !args.abstraction {
+                let backend = Explicit::new(kripke, limits);
+                return search_on(&args, backend, phi, &atoms, groups, start, |_, _| {});
+            }
+            let used = phi.atoms();
+            let backend = Abstraction::new(model, kripke, used.iter().map(|a| &**a), limits)
+                .map_err(|e| e.to_string())?;
+            search_on(
+                &args,
+                backend,
+                phi,
+                &atoms,
+                groups,
+                start,
+                report_abstraction,
+            )
         }
         "spin" => {
             let phi = need_phi()?;
             let backend = Spin::stepwise(&args.model, &args.atoms, limits)?;
-            search_on(&args, backend, phi, &args.atoms, Vec::new(), start)
+            search_on(
+                &args,
+                backend,
+                phi,
+                &args.atoms,
+                Vec::new(),
+                start,
+                |_, _| {},
+            )
         }
         "tapaal" => {
             let dir = PathBuf::from(&args.model);
@@ -325,20 +358,29 @@ fn run() -> Result<(), String> {
                 .ok_or(format!("{id}: not in {exam}.xml"))?;
             let atoms: Vec<String> = property.atoms.iter().map(|(a, _)| a.to_string()).collect();
             let backend = Tapaal::new(&pnml, net, property.atoms, limits);
-            search_on(&args, backend, property.formula, &atoms, Vec::new(), start)
+            search_on(
+                &args,
+                backend,
+                property.formula,
+                &atoms,
+                Vec::new(),
+                start,
+                |_, _| {},
+            )
         }
         "traces" => {
             let phi = need_phi()?;
             let set =
                 TraceSet::parse(&read(&args.model)?).map_err(|e| format!("{}: {e}", args.model))?;
             let atoms: Vec<String> = set.atoms().iter().map(|a| a.to_string()).collect();
-            search_on(&args, set, phi, &atoms, Vec::new(), start)
+            search_on(&args, set, phi, &atoms, Vec::new(), start, |_, _| {})
         }
         other => Err(format!("unknown back end {other}")),
     }
 }
 
-/// Classifies, searches, gates and prints the JSON line.
+/// Classifies, searches, gates and prints the JSON line, with the back
+/// end's own fields from `report`.
 fn search_on<B: Backend>(
     args: &Args,
     backend: B,
@@ -346,6 +388,7 @@ fn search_on<B: Backend>(
     atoms: &[String],
     groups: Vec<Vec<Arc<str>>>,
     start: Instant,
+    report: impl FnOnce(&B, &mut String),
 ) -> Result<(), String> {
     let used = phi.atoms();
     if let Some(missing) = used.iter().find(|a| !atoms.iter().any(|b| b == &***a)) {
@@ -546,6 +589,12 @@ fn search_on<B: Backend>(
     }
     field(
         &mut out,
+        "backend_time",
+        &format!("{:.3}", c.backend_time.as_secs_f64()),
+    );
+    report(oracle.backend(), &mut out);
+    field(
+        &mut out,
         "grade_time",
         &format!("{:.4}", grading.time.as_secs_f64()),
     );
@@ -560,6 +609,23 @@ fn search_on<B: Backend>(
     out.push('}');
     println!("{out}");
     Ok(())
+}
+
+/// The abstraction's counts, as JSON fields.
+fn report_abstraction(backend: &Abstraction, out: &mut String) {
+    let n = backend.counts();
+    let kept = backend.kept().iter().filter(|&&k| k).count();
+    for (name, value) in [
+        ("abstract_proofs", n.abstract_proofs),
+        ("refinements", n.refinements),
+        ("kept_components", kept as u64),
+        ("components", backend.kept().len() as u64),
+        ("abstract_states", n.abstract_states as u64),
+    ] {
+        field(out, name, &value.to_string());
+    }
+    let time = n.abstract_time.as_secs_f64();
+    field(out, "abstract_time", &format!("{time:.3}"));
 }
 
 /// Appends `"name":value,` to a JSON object under construction.

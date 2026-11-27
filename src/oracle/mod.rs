@@ -5,6 +5,7 @@
 //! to refute later candidates without another model-checking call. See
 //! `docs/dev/oracle-performance.md` for the tiered design and its costs.
 
+pub mod abstraction;
 pub mod explicit;
 pub(crate) mod hoa;
 mod implication;

@@ -31,7 +31,7 @@
 //! (see "Trace sets" in `docs/dev/oracle.md`).
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::process::Limits;
 use super::spot::{implications, syntactic_implications};
@@ -57,6 +57,8 @@ pub struct Counters {
     pub backend_calls: u64,
     /// Back-end calls that answered [`Verdict::Unknown`].
     pub backend_unknowns: u64,
+    /// The time spent inside back-end calls.
+    pub backend_time: Duration,
 }
 
 /// A model-checking oracle for one fixed model, with `B` as its last tier.
@@ -118,6 +120,11 @@ impl<B: Backend> Oracle<B> {
         self.counters
     }
 
+    /// The back end, for its own counts.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// The semantics of the back end's runs, which every Spot call about
     /// this model must use.
     pub fn semantics(&self) -> Semantics {
@@ -152,7 +159,10 @@ impl<B: Backend> Oracle<B> {
             Verdict::Holds
         } else {
             self.counters.backend_calls += 1;
-            match self.backend.check(formula) {
+            let started = Instant::now();
+            let verdict = self.backend.check(formula);
+            self.counters.backend_time += started.elapsed();
+            match verdict {
                 Verdict::Holds => {
                     if self.cheap_tiers {
                         self.learn_truth(formula);

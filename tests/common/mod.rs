@@ -106,3 +106,17 @@ pub fn mutant(rng: &mut Rng, f: &Formula, depth: usize, atoms: &[&str]) -> Formu
     let target = rng.below(f.n_subformulae());
     replace(f, target, &formula(rng, depth, atoms))
 }
+
+/// The `ltl pN { … }` properties of a RERS Promela file, by number.
+pub fn properties(source: &str) -> Vec<(u32, Formula)> {
+    source
+        .lines()
+        .filter_map(|line| line.strip_prefix("ltl p"))
+        .map(|rest| {
+            let (number, body) = rest.split_once(char::is_whitespace).unwrap();
+            let body = body.trim().strip_prefix('{').unwrap().trim_end();
+            let body = body.strip_suffix('}').unwrap();
+            (number.parse().unwrap(), body.parse().unwrap())
+        })
+        .collect()
+}

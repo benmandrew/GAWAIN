@@ -61,6 +61,9 @@
 //! formula without `X` cannot tell a run with these stutter steps from one
 //! without, so the structure keeps exactly what such a formula observes.
 //! `docs/dev/rers-kripke.md` gives the reasons and the measured sizes.
+//!
+//! [`Model::explore_abstract`] explores an over-approximation that keeps
+//! only some components, for [`crate::oracle::abstraction`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -664,16 +667,87 @@ impl Layout {
 }
 
 /// Adds the state with these local states and this last action, if any.
-type AddState<'a> = dyn FnMut(&[u32], Option<u32>) -> Result<(), Error> + 'a;
+/// The flag says whether the step is certain (see [`Model::explore_abstract`]).
+type AddState<'a> = dyn FnMut(&[u32], Option<u32>, bool) -> Result<(), Error> + 'a;
+
+/// The blocks whose branches a component may take: that of its own local
+/// state when it is kept, every block when it is chaos.
+fn available(c: &Component, kept: bool, local: u32) -> &[Vec<Branch>] {
+    match kept {
+        true => &c.branches[local as usize..=local as usize],
+        false => &c.branches,
+    }
+}
 
 impl Model {
+    /// The number of component processes.
+    pub fn component_count(&self) -> usize {
+        self.components.len()
+    }
+
+    /// For each component, whether one of its branches records, on `act`,
+    /// the action that one of `atoms` tests. Names that are not atoms of
+    /// the model are ignored.
+    pub fn recorders<'a>(&self, atoms: impl IntoIterator<Item = &'a str>) -> Vec<bool> {
+        let mut tested = vec![false; self.actions.len()];
+        for name in atoms {
+            for (atom, action) in &self.atoms {
+                if &**atom == name {
+                    tested[*action as usize] = true;
+                }
+            }
+        }
+        (self.components.iter())
+            .map(|c| {
+                (c.branches.iter().flatten()).any(|b| b.act.is_some_and(|a| tested[a as usize]))
+            })
+            .collect()
+    }
+
+    /// The channels each component receives or sends on.
+    fn channels(&self) -> Vec<Vec<u32>> {
+        (self.components.iter())
+            .map(|c| {
+                let mut used: Vec<u32> = (c.branches.iter().flatten())
+                    .flat_map(|b| b.recv.into_iter().chain(b.send))
+                    .map(|(chan, _)| chan)
+                    .collect();
+                used.sort_unstable();
+                used.dedup();
+                used
+            })
+            .collect()
+    }
+
+    /// The chaos component that shares the most channels with the kept
+    /// ones, the lowest-numbered on a tie, or `None` when every component
+    /// is kept.
+    pub fn nearest_chaos(&self, kept: &[bool]) -> Option<usize> {
+        let channels = self.channels();
+        let mut near: Vec<u32> = (channels.iter().zip(kept))
+            .filter(|(_, &k)| k)
+            .flat_map(|(used, _)| used.iter().copied())
+            .collect();
+        near.sort_unstable();
+        near.dedup();
+        let shared = |i: usize| {
+            (channels[i].iter())
+                .filter(|c| near.binary_search(c).is_ok())
+                .count()
+        };
+        (0..self.components.len())
+            .filter(|&i| !kept[i])
+            .min_by_key(|&i| std::cmp::Reverse(shared(i)))
+    }
+
     /// The local state each component reaches by taking its silent `nop`
-    /// receive, if that is its only branch, else its initial state.
-    fn start(&self) -> Vec<u32> {
+    /// receive, if that is its only branch, else its initial state. A chaos
+    /// component has no local state, and its field is always 0.
+    fn start(&self, kept: &[bool]) -> Vec<u32> {
         let nop = self.actions.iter().position(|a| a == "nop");
-        self.components
-            .iter()
-            .map(|c| match &c.branches[c.initial as usize][..] {
+        (self.components.iter().zip(kept))
+            .map(|(c, &kept)| match &c.branches[c.initial as usize][..] {
+                _ if !kept => 0,
                 [b] if b.send.is_none()
                     && b.act.is_none()
                     && b.recv.is_some_and(|(chan, msg)| {
@@ -689,13 +763,19 @@ impl Model {
 
     /// Hands `message` from component `from` to each branch that can
     /// receive it in `next`, follows any send that branch makes in turn, and
-    /// adds each state where the chain ends. Returns whether any branch
-    /// received it; fails when a send after the first finds no receiver.
+    /// adds each state where the chain ends. A chaos component may receive
+    /// with any of its branches and keeps no local state. `certain` says
+    /// whether the step so far lies in kept components. Returns whether any
+    /// branch received it; with every component kept, fails when a send
+    /// after the first finds no receiver.
+    #[allow(clippy::too_many_arguments)]
     fn deliver(
         &self,
+        kept: &[bool],
         from: usize,
         message: (u32, u32),
         act: Option<u32>,
+        certain: bool,
         next: &mut [u32],
         add: &mut AddState,
     ) -> Result<bool, Error> {
@@ -705,16 +785,21 @@ impl Model {
                 continue;
             }
             let local = next[j];
-            for r in &d.branches[local as usize] {
+            for r in available(d, kept[j], local).iter().flatten() {
                 if r.recv != Some(message) {
                     continue;
                 }
                 received = true;
-                next[j] = r.target;
+                if kept[j] {
+                    next[j] = r.target;
+                }
                 let act = r.act.or(act);
+                let certain = certain && kept[j];
                 match r.send {
-                    None => add(next, act)?,
-                    Some(onward) => self.deliver_or_block(j, onward, act, next, add)?,
+                    None => add(next, act, certain)?,
+                    Some(onward) => {
+                        self.deliver_or_block(kept, j, onward, act, certain, next, add)?
+                    }
                 }
                 next[j] = local;
             }
@@ -723,16 +808,21 @@ impl Model {
     }
 
     /// [`Model::deliver`] for a send that follows an assignment, which
-    /// would block in SPIN without a receiver.
+    /// would block in SPIN without a receiver. With every component kept
+    /// that fails; in an abstraction the chain is dropped, since no
+    /// concrete step follows it.
+    #[allow(clippy::too_many_arguments)]
     fn deliver_or_block(
         &self,
+        kept: &[bool],
         from: usize,
         message: (u32, u32),
         act: Option<u32>,
+        certain: bool,
         next: &mut [u32],
         add: &mut AddState,
     ) -> Result<(), Error> {
-        if self.deliver(from, message, act, next, add)? {
+        if self.deliver(kept, from, message, act, certain, next, add)? || kept.contains(&false) {
             return Ok(());
         }
         let (chan, msg) = message;
@@ -749,6 +839,29 @@ impl Model {
     /// 128 bits, when there are more states than a [`StateId`] can number,
     /// or when a send inside a step finds no receiver.
     pub fn explore(&self) -> Result<Kripke, Error> {
+        self.explore_abstract(&vec![true; self.components.len()])
+    }
+
+    /// Explores the *localisation abstraction* that keeps the components
+    /// marked in `kept`, one flag per component, and makes the others
+    /// *chaos*. A chaos component has no local state, every one of its
+    /// branches is available in every state, and a guard conjunct over its
+    /// state counts as true. The last action stays exact. A chain that
+    /// finds no receiver is dropped. A state gets the stutter self-loop
+    /// when it has no *certain* step: one that starts and runs only in kept
+    /// components and whose guard reads only kept ones.
+    ///
+    /// Every concrete step maps to one abstract step with the same last
+    /// action, and a concrete deadlock maps to a state with the self-loop,
+    /// so every run of [`Model::explore`] has a run here with the same
+    /// labels. A formula, with or without `X`, that holds here therefore
+    /// holds there. With every component kept, the result is that of
+    /// [`Model::explore`]. See "Localisation abstraction" in
+    /// `docs/dev/oracle.md`.
+    pub fn explore_abstract(&self, kept: &[bool]) -> Result<Kripke, Error> {
+        if kept.len() != self.components.len() {
+            return error(0, "one kept flag is needed per component");
+        }
         let layout = Layout::new(self)?;
         let mut atom_of = vec![None; self.actions.len()];
         for (i, (_, action)) in self.atoms.iter().enumerate() {
@@ -758,7 +871,7 @@ impl Model {
 
         let mut index: HashMap<Key, StateId, BuildHasherDefault<KeyHasher>> = HashMap::default();
         let mut queue: Vec<Key> = Vec::new();
-        let first = layout.pack(&self.start(), self.initial_action);
+        let first = layout.pack(&self.start(kept), self.initial_action);
         index.insert(first, 0);
         queue.push(first);
 
@@ -769,7 +882,9 @@ impl Model {
         while head < queue.len() {
             let action = layout.unpack(queue[head], &mut locals);
             successors.clear();
-            let mut add = |next: &[u32], act: Option<u32>| -> Result<(), Error> {
+            let mut certain_step = false;
+            let mut add = |next: &[u32], act: Option<u32>, certain: bool| -> Result<(), Error> {
+                certain_step |= certain;
                 let key = layout.pack(next, act.unwrap_or(action));
                 let id = match index.get(&key) {
                     Some(&id) => id,
@@ -786,35 +901,39 @@ impl Model {
                 Ok(())
             };
             for (i, c) in self.components.iter().enumerate() {
-                for b in &c.branches[locals[i] as usize] {
+                for b in available(c, kept[i], locals[i]).iter().flatten() {
                     let enabled = match b.recv {
                         Some(offer) => self.offers.binary_search(&offer).is_ok(),
                         None => (b.guard.iter()).all(|(k, allowed)| {
-                            allowed.binary_search(&locals[*k as usize]).is_ok()
+                            let k = *k as usize;
+                            !kept[k] || allowed.binary_search(&locals[k]).is_ok()
                         }),
                     };
                     if !enabled {
                         continue;
                     }
+                    let certain = kept[i] && b.guard.iter().all(|(k, _)| kept[*k as usize]);
                     next.copy_from_slice(&locals);
-                    next[i] = b.target;
+                    if kept[i] {
+                        next[i] = b.target;
+                    }
                     match b.send {
-                        None => add(&next, b.act)?,
+                        None => add(&next, b.act, certain)?,
                         // A send that begins its branch waits for a receiver.
                         Some(message) if b.recv.is_none() && b.guard.is_empty() => {
-                            self.deliver(i, message, b.act, &mut next, &mut add)?;
+                            self.deliver(kept, i, message, b.act, certain, &mut next, &mut add)?;
                         }
-                        Some(message) => {
-                            self.deliver_or_block(i, message, b.act, &mut next, &mut add)?
-                        }
+                        Some(message) => self.deliver_or_block(
+                            kept, i, message, b.act, certain, &mut next, &mut add,
+                        )?,
                     }
                 }
             }
-            successors.sort_unstable();
-            successors.dedup();
-            if successors.is_empty() {
+            if !certain_step {
                 successors.push(head as StateId);
             }
+            successors.sort_unstable();
+            successors.dedup();
             kripke.push_state(atom_of[action as usize], &successors);
             head += 1;
         }
@@ -1104,5 +1223,89 @@ active proctype Proc2()
             let e = explore(&SMALL_2018.replace(from, to)).unwrap_err();
             assert!(e.message.contains(words), "{e}");
         }
+    }
+
+    /// Every state, its atom and its successors, in number order.
+    fn listing(k: &Kripke) -> Vec<(Option<&str>, Vec<StateId>)> {
+        (0..k.state_count() as StateId)
+            .map(|s| (atom(k, s), k.successors(s).to_vec()))
+            .collect()
+    }
+
+    /// The label words of length `n` from the initial state.
+    fn words(k: &Kripke, n: usize) -> std::collections::BTreeSet<Vec<Option<&str>>> {
+        let mut paths = vec![(vec![atom(k, 0)], 0)];
+        for _ in 1..n {
+            paths = (paths.into_iter())
+                .flat_map(|(word, s)| {
+                    (k.successors(s).iter()).map(move |&t| {
+                        let mut word = word.clone();
+                        word.push(atom(k, t));
+                        (word, t)
+                    })
+                })
+                .collect();
+        }
+        paths.into_iter().map(|(word, _)| word).collect()
+    }
+
+    #[test]
+    fn keeping_every_component_is_the_concrete_structure() {
+        for source in [SMALL, SMALL_2018] {
+            let model = Model::parse(source).unwrap();
+            let all = vec![true; model.component_count()];
+            let k = model.explore_abstract(&all).unwrap();
+            assert_eq!(listing(&k), listing(&model.explore().unwrap()));
+        }
+        let model = Model::parse(SMALL).unwrap();
+        let e = model.explore_abstract(&[true]).unwrap_err();
+        assert!(e.message.contains("one kept flag"), "{e}");
+    }
+
+    #[test]
+    fn a_chaos_component_adds_runs_and_keeps_every_concrete_one() {
+        // Proc2 is never in state 22 before the chain, so concretely the
+        // chain never runs and `h` is never recorded.
+        let source = SMALL_2018.replace("state_2==21", "state_2==22");
+        let model = Model::parse(&source).unwrap();
+        let concrete = model.explore().unwrap();
+        let chaos = model.explore_abstract(&[true, true, false]).unwrap();
+        let h = Some("p_h");
+        for n in 1..6 {
+            let (c, a) = (words(&concrete, n), words(&chaos, n));
+            assert!(c.is_subset(&a), "length {n}: {c:?} not in {a:?}");
+            assert!(c.iter().all(|w| !w.contains(&h)));
+        }
+        // With Proc2 chaos its guard conjunct counts as true, so the chain
+        // runs, Proc2 records `h`, and `h` repeats: no step is certain
+        // there, so the state keeps its self-loop.
+        let a = words(&chaos, 4);
+        assert!(a.contains(&vec![None, h, h, h]), "{a:?}");
+    }
+
+    #[test]
+    fn a_concrete_deadlock_keeps_its_self_loop() {
+        // Concretely (2, 12, 22, h) deadlocks. With Proc0 chaos, the steps
+        // it may still take there are not certain, so the abstract state
+        // keeps the stutter self-loop.
+        let model = Model::parse(SMALL_2018).unwrap();
+        let chaos = model.explore_abstract(&[false, true, true]).unwrap();
+        let done = (0..chaos.state_count() as StateId)
+            .find(|&s| atom(&chaos, s) == Some("p_h"))
+            .unwrap();
+        assert!(chaos.successors(done).contains(&done));
+    }
+
+    #[test]
+    fn refinement_starts_at_the_recorders_and_follows_the_channels() {
+        let model = Model::parse(SMALL_2018).unwrap();
+        assert_eq!(model.recorders(["p_h"]), [false, false, true]);
+        assert_eq!(model.recorders(["p_a", "other"]), [false, true, false]);
+        // Proc1 shares p1_2 with Proc2; Proc0 shares nothing with it.
+        assert_eq!(model.nearest_chaos(&[false, false, true]), Some(1));
+        assert_eq!(model.nearest_chaos(&[false, true, true]), Some(0));
+        // Nothing kept: every component shares nothing, so the first.
+        assert_eq!(model.nearest_chaos(&[false, false, false]), Some(0));
+        assert_eq!(model.nearest_chaos(&[true, true, true]), None);
     }
 }
