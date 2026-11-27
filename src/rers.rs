@@ -670,6 +670,11 @@ impl Layout {
 /// The flag says whether the step is certain (see [`Model::explore_abstract`]).
 type AddState<'a> = dyn FnMut(&[u32], Option<u32>, bool) -> Result<(), Error> + 'a;
 
+/// The chaos sends already followed from one state, as (component,
+/// message, action so far, local states), so that a chain through chaos
+/// components is followed once per distinct way of reaching it.
+type Seen = std::collections::HashSet<(usize, (u32, u32), Option<u32>, Vec<u32>)>;
+
 /// The blocks whose branches a component may take: that of its own local
 /// state when it is kept, every block when it is chaos.
 fn available(c: &Component, kept: bool, local: u32) -> &[Vec<Branch>] {
@@ -778,6 +783,7 @@ impl Model {
         certain: bool,
         next: &mut [u32],
         add: &mut AddState,
+        seen: &mut Seen,
     ) -> Result<bool, Error> {
         let mut received = false;
         for (j, d) in self.components.iter().enumerate() {
@@ -797,8 +803,12 @@ impl Model {
                 let certain = certain && kept[j];
                 match r.send {
                     None => add(next, act, certain)?,
+                    // A chaos component changes no local state, so a chain
+                    // that reaches the same chaos send with the same state
+                    // and action again ends the same way.
+                    Some(onward) if !kept[j] && !seen.insert((j, onward, act, next.to_vec())) => {}
                     Some(onward) => {
-                        self.deliver_or_block(kept, j, onward, act, certain, next, add)?
+                        self.deliver_or_block(kept, j, onward, act, certain, next, add, seen)?
                     }
                 }
                 next[j] = local;
@@ -821,8 +831,11 @@ impl Model {
         certain: bool,
         next: &mut [u32],
         add: &mut AddState,
+        seen: &mut Seen,
     ) -> Result<(), Error> {
-        if self.deliver(kept, from, message, act, certain, next, add)? || kept.contains(&false) {
+        if self.deliver(kept, from, message, act, certain, next, add, seen)?
+            || kept.contains(&false)
+        {
             return Ok(());
         }
         let (chan, msg) = message;
@@ -878,10 +891,12 @@ impl Model {
         let mut locals = vec![0; self.components.len()];
         let mut next = locals.clone();
         let mut successors: Vec<StateId> = Vec::new();
+        let mut seen = Seen::new();
         let mut head = 0;
         while head < queue.len() {
             let action = layout.unpack(queue[head], &mut locals);
             successors.clear();
+            seen.clear();
             let mut certain_step = false;
             let mut add = |next: &[u32], act: Option<u32>, certain: bool| -> Result<(), Error> {
                 certain_step |= certain;
@@ -921,10 +936,11 @@ impl Model {
                         None => add(&next, b.act, certain)?,
                         // A send that begins its branch waits for a receiver.
                         Some(message) if b.recv.is_none() && b.guard.is_empty() => {
-                            self.deliver(kept, i, message, b.act, certain, &mut next, &mut add)?;
+                            let (next, add) = (&mut next, &mut add);
+                            self.deliver(kept, i, message, b.act, certain, next, add, &mut seen)?;
                         }
                         Some(message) => self.deliver_or_block(
-                            kept, i, message, b.act, certain, &mut next, &mut add,
+                            kept, i, message, b.act, certain, &mut next, &mut add, &mut seen,
                         )?,
                     }
                 }
