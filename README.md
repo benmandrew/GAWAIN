@@ -46,6 +46,7 @@ Tests that need an external tool skip with a printed reason when the tool is not
 | [Oracle](docs/dev/oracle.md) | the tiered oracle and its counters |
 | [Oracle performance](docs/dev/oracle-performance.md) | cost of one query on each back end, and the tier design |
 | [Oracle measurements](docs/dev/oracle-measurements.md) | per-query times and hit rates on RERS and LMCS-2006 |
+| [Localisation abstraction](docs/dev/abstraction.md) | abstraction policies on RERS, measured on whole searches |
 | [LTL formulas](docs/dev/ltl.md) | the formula type and its canonical form |
 | [Trace sets](docs/dev/trace-sets.md) | the trace-set back end and its instances |
 | [RERS models](docs/dev/rers-kripke.md) | RERS Promela models as explicit Kripke structures |
