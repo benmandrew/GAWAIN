@@ -36,18 +36,18 @@ The 36 large instances ran locally at 120 generations of 80, seeds 1 to 10, with
 
 The ratio was smaller at 120 × 80 because the back end was a smaller share of a longer run. A later rerun of 2016 105 p17 seed 1 with the timers of "Where the time goes" spent 139.0 s in the search with `support`: 33.5 s in the back end, 83.8 s in tier 2's Spot execs and 14.7 s waiting on the counter.
 
-After the Spot batches of `ca5ec52` ("Batches of queries" in `oracle.md`), the same comparison ran again with seeds 1 to 3 (local machine, 5 jobs, 3600 s per run). 213 runs finished; the 3 `tuned` runs of 2018 101 p5 reached 3600 s. All 105 pairs took the same course. The median `tuned` run of the large group fell from 67.9 s to 38.5 s, and `support` now gave a ratio of 0.905 (p = 7.8 × 10⁻⁶, 29 of 35 faster): 0.808 on 105, 0.921 on 106 and 0.947 on 2018 101. Per run, in medians:
+The same comparison then ran twice more with seeds 1 to 3 (local machine, 5 jobs, 3600 s per run): once after the Spot batches of `ca5ec52` ("Batches of queries" in `oracle.md`), and once on `646943e`, which adds batched evictions and the lasso cache's atom vectors. In each, 213 runs finished, the 3 `tuned` runs of 2018 101 p5 reached 3600 s, and all 105 pairs took the same course. Over seeds 1 to 3, the median `tuned` run of the large group took 66.7 s on `c86f4c9`, 38.4 s on `ca5ec52` and 32.6 s on `646943e`. On `646943e`, `support` gave a ratio of 0.894 (p = 9.8 × 10⁻⁹, 33 of 35 faster): 0.812 on 105 (11 of 11), 0.906 on 106 (10 of 11) and 0.943 on 2018 101 (12 of 13). Per run, in medians over the pairs:
 
 | Problem | Arm | Back end | Spot | Lassos | Count wait | Rest | Wall |
 |---|---|---|---|---|---|---|---|
-| 2016 105 | `tuned` | 21.84 s | 9.56 s | 1.24 s | 1.38 s | 3.85 s | 41.89 s |
-| 2016 105 | `support` | 11.00 s | 9.16 s | 1.30 s | 1.71 s | 4.01 s | 32.05 s |
-| 2016 106 | `tuned` | 29.40 s | 6.66 s | 0.87 s | 1.07 s | 3.66 s | 46.55 s |
-| 2016 106 | `support` | 25.42 s | 6.70 s | 0.86 s | 1.24 s | 3.74 s | 41.21 s |
-| 2018 101 | `tuned` | 10.00 s | 5.28 s | 1.01 s | 0.65 s | 3.66 s | 25.88 s |
-| 2018 101 | `support` | 9.09 s | 5.31 s | 0.99 s | 0.58 s | 3.76 s | 24.76 s |
+| 2016 105 | `tuned` | 19.45 s | 8.37 s | 0.16 s | 1.46 s | 3.68 s | 38.13 s |
+| 2016 105 | `support` | 9.63 s | 8.49 s | 0.15 s | 1.66 s | 3.78 s | 29.11 s |
+| 2016 106 | `tuned` | 25.33 s | 6.39 s | 0.14 s | 1.28 s | 3.50 s | 39.53 s |
+| 2016 106 | `support` | 22.06 s | 6.35 s | 0.15 s | 1.34 s | 3.56 s | 38.99 s |
+| 2018 101 | `tuned` | 8.80 s | 4.88 s | 0.18 s | 0.94 s | 3.46 s | 22.58 s |
+| 2018 101 | `support` | 7.26 s | 4.71 s | 0.18 s | 0.97 s | 3.59 s | 21.30 s |
 
-The back end is now half of a 2016 run, and `support` halves it on 105. On 106 and 2018 101 it saves less: M̂ proved a median of 56% of the back-end queries on 105, 35% on 106 and 23% on 2018 101, and every other query pays for M after M̂. The rest of the search, outside the oracle and the wait on the counter, is under 4.1 s per run in every row.
+The back end is now half of a 2016 run, and `support` halves it on 105. On 106 and 2018 101 it saves less: M̂ proved a median of 57% of the back-end queries on 105, 31% on 106 and 23% on 2018 101, and every other query pays for M after M̂. Spot is the next largest cost, at 4.7 to 8.5 s per run. Tier 1's lasso checks, 0.9 to 1.3 s per run on `ca5ec52`, now take under 0.2 s. The rest of the search, outside the oracle and the wait on the counter, is under 3.8 s per run in every row. The medians hide 2018 101 p13: on `646943e` its 6 runs took 1,438 to 1,797 s, of which 1,094 to 1,254 s was waiting on the counter, with 52 to 60 failed counts per run. The counter, not the oracle, sets the length of that search.
 
 ## Whole searches on 2016 problem 107
 
@@ -78,7 +78,7 @@ At 30 × 40 the back end is most of a large run, and `support` cuts it. Medians 
 
 On 2018 101 the search waits on the model-counting thread for 12.95 s then 14.18 s, half the run, so the back end's saving barely shows in the wall time. The rest of the search took 2.2 to 2.9 s per run on 2016 and 5.2 s on 2018.
 
-Two changes on this branch follow from that. The counter's monoid rows are cut to their accepting components ("Rows cut to accepting components" in `search.md`), which cut the count's time in process from 216.8 s to 145.3 s over one dump of each of the 66 instances. And `spot_time` showed that tier 2's `ltlfilt` execs were the largest unmeasured cost at 120 × 80: on 2016 106 p3 seed 1 with `support`, 4,222 execs took 99.2 s of a 127.4 s run, against 15.5 s for the back end. One exec per generation for all queries ("Batches of queries" in `oracle.md`) brought that run to 51.2 s with the same repairs.
+Four changes on this branch follow from that. The counter's monoid rows are cut to their accepting components ("Rows cut to accepting components" in `search.md`), which cut the count's time in process from 216.8 s to 145.3 s over one dump of each of the 66 instances. And `spot_time` showed that tier 2's `ltlfilt` execs were the largest unmeasured cost at 120 × 80: on 2016 106 p3 seed 1 with `support`, 4,222 execs took 99.2 s of a 127.4 s run, against 15.5 s for the back end. One exec per generation for all queries ("Batches of queries" in `oracle.md`) brought that run to 51.2 s with the same repairs. Evictions batched the same way brought it to 50.0 s, and atom vectors in the lasso cache ("Atom vectors in the lasso cache" in `oracle.md`) cut tier 1's time on it from 1.70 s to 0.35 s.
 
 ## Decisions
 
