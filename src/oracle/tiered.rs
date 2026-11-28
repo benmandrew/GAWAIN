@@ -25,12 +25,15 @@
 //! `docs/dev/oracle-performance.md`, `docs/dev/oracle.md` and the eviction
 //! measurements in `docs/dev/oracle-measurements.md`.
 //!
+//! [`Oracle::check_all`] runs tier 2's Spot execs once for a list of
+//! queries, so a generation pays one exec start where it paid one per query.
+//!
 //! [`Oracle::memo_only`] keeps tier 0 and the back end and drops tiers 1
 //! and 2, for a back end that answers in process faster than they do: a
 //! trace set answers in microseconds, and one Spot exec costs milliseconds
 //! (see "Trace sets" in `docs/dev/oracle.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::process::Limits;
@@ -59,6 +62,10 @@ pub struct Counters {
     pub backend_unknowns: u64,
     /// The time spent inside back-end calls.
     pub backend_time: Duration,
+    /// The time spent in `ltlfilt` execs.
+    pub spot_time: Duration,
+    /// The time spent checking queries against stored lassos (tier 1).
+    pub lasso_time: Duration,
 }
 
 /// A model-checking oracle for one fixed model, with `B` as its last tier.
@@ -83,6 +90,18 @@ pub struct Oracle<B> {
     counters: Counters,
     /// Whether tiers 1 and 2 run.
     cheap_tiers: bool,
+    /// What [`Oracle::check_all`]'s Spot execs found, by canonical query,
+    /// while its queries run.
+    batch: HashMap<Formula, Batched>,
+}
+
+/// The execs of a batch for one query: the truths it was checked
+/// against, whether the rules proved one of them implies it, and what the
+/// complete check found when the rules did not, if it ran.
+struct Batched {
+    truths: HashSet<Formula>,
+    proved: bool,
+    complete: Option<bool>,
 }
 
 impl<B: Backend> Oracle<B> {
@@ -98,6 +117,7 @@ impl<B: Backend> Oracle<B> {
             spot_limits,
             counters: Counters::default(),
             cheap_tiers: true,
+            batch: HashMap::new(),
         }
     }
 
@@ -139,6 +159,101 @@ impl<B: Backend> Oracle<B> {
         self.backend.runs().unwrap_or(self.lassos.lassos())
     }
 
+    /// [`Oracle::check`] on each of `formulas` in order, with tier 2 run
+    /// first for all of them in two execs. Each query that the memo and the
+    /// lassos do not answer is paired with the truths stored now. One exec
+    /// of the rules takes every pair, and one exec of the complete check
+    /// the pairs of the queries the rules left, with 250 ms
+    /// per query. The queries then run one by one. A query the batch proved
+    /// holds, and tier 2 checks any other query only against the truths
+    /// stored since. One exec costs about 13 ms to start, so this saves
+    /// about one start per query. A batch exec that fails leaves its
+    /// queries to their own execs.
+    ///
+    /// Verdicts are those of [`Oracle::check`] in turn whenever the back end
+    /// never answers `Unknown`. Tier 2 proves only truths, so the lassos
+    /// stored follow the same sequence, but the truths stored can differ:
+    /// the batch may prove a query from a truth evicted later, or within a
+    /// budget its own exec would have exceeded. With `Unknown`, such a query
+    /// holds where `check` would have asked the back end.
+    pub fn check_all(&mut self, formulas: &[Formula]) -> Vec<Verdict> {
+        if self.cheap_tiers {
+            self.prefetch(formulas);
+        }
+        let verdicts = formulas.iter().map(|f| self.check(f)).collect();
+        self.batch.clear();
+        verdicts
+    }
+
+    /// Fills [`Oracle::batch`] for the queries of `formulas` that tiers 0
+    /// and 1 do not answer now.
+    fn prefetch(&mut self, formulas: &[Formula]) {
+        let mut queries: Vec<(Formula, &Formula, Vec<Formula>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for formula in formulas {
+            let key = formula.canonical_shared(&mut self.canonical);
+            if self.memo.contains_key(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            let started = Instant::now();
+            let refuted = self.lassos.refutes(formula).is_some();
+            self.counters.lasso_time += started.elapsed();
+            if !refuted {
+                let truths = self.truths.may_imply(formula).cloned().collect();
+                queries.push((key, formula, truths));
+            }
+        }
+        let pairs: Vec<_> = (queries.iter())
+            .flat_map(|(_, formula, truths)| truths.iter().map(move |t| (t, *formula)))
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        let Some(proved) = self.spot_batch(syntactic_implications, &pairs, self.spot_limits) else {
+            return;
+        };
+        let mut proved = proved.into_iter();
+        let proved: Vec<bool> = (queries.iter())
+            .map(|(_, _, truths)| (proved.by_ref().take(truths.len())).fold(false, |a, p| a | p))
+            .collect();
+        // The complete check, once for every query the rules left, with
+        // each query's budget.
+        let left: Vec<usize> = (0..queries.len())
+            .filter(|&i| !proved[i] && !queries[i].2.is_empty())
+            .collect();
+        let q = &queries;
+        let pairs: Vec<_> = (left.iter())
+            .flat_map(|&i| q[i].2.iter().map(move |t| (t, q[i].1)))
+            .collect();
+        let limits = Limits {
+            timeout: (self.spot_limits.timeout).min(COMPLETE_CHECK_BUDGET * left.len() as u32),
+            ..self.spot_limits
+        };
+        let complete = match pairs.is_empty() {
+            true => None,
+            false => self.spot_batch(implications, &pairs, limits),
+        };
+        let mut found = vec![None; queries.len()];
+        if let Some(complete) = complete {
+            let mut complete = complete.into_iter();
+            for &i in &left {
+                let n = queries[i].2.len();
+                found[i] = Some((complete.by_ref().take(n)).fold(false, |a, p| a | p));
+            }
+        }
+        for (((key, _, truths), proved), complete) in queries.into_iter().zip(proved).zip(found) {
+            let truths = truths.into_iter().collect();
+            self.batch.insert(
+                key,
+                Batched {
+                    truths,
+                    proved,
+                    complete,
+                },
+            );
+        }
+    }
+
     /// Decides whether the model satisfies `formula`, cheapest tier first.
     pub fn check(&mut self, formula: &Formula) -> Verdict {
         self.counters.queries += 1;
@@ -147,14 +262,16 @@ impl<B: Backend> Oracle<B> {
             self.counters.memo_hits += 1;
             return verdict.clone();
         }
+        let started = Instant::now();
         let refuted = match self.cheap_tiers {
             true => self.lassos.refutes(formula).cloned(),
             false => None,
         };
+        self.counters.lasso_time += started.elapsed();
         let verdict = if let Some(lasso) = refuted {
             self.counters.lasso_hits += 1;
             Verdict::Fails(lasso)
-        } else if self.cheap_tiers && self.implied_by_a_truth(formula) {
+        } else if self.cheap_tiers && self.implied_by_a_truth(formula, &key) {
             self.counters.implication_hits += 1;
             Verdict::Holds
         } else {
@@ -188,15 +305,32 @@ impl<B: Backend> Oracle<B> {
     /// Tier 2: does Spot prove that some known truth implies `formula`?
     /// The rewriting rules go first; the complete check runs only when they
     /// prove nothing, and for at most [`COMPLETE_CHECK_BUDGET`].
-    fn implied_by_a_truth(&mut self, formula: &Formula) -> bool {
+    /// A query in [`Oracle::batch`] skips the checks the batch made on the
+    /// truths it checked.
+    fn implied_by_a_truth(&mut self, formula: &Formula, key: &Formula) -> bool {
+        let batched = self.batch.remove(key);
+        if batched.as_ref().is_some_and(|b| b.proved) {
+            return true;
+        }
         let survivors: Vec<Formula> = self.truths.may_imply(formula).cloned().collect();
-        let pairs: Vec<_> = survivors.iter().map(|truth| (truth, formula)).collect();
+        let fresh: Vec<_> = (survivors.iter())
+            .filter(|t| batched.as_ref().is_none_or(|b| !b.truths.contains(*t)))
+            .map(|truth| (truth, formula))
+            .collect();
         if self
-            .spot(syntactic_implications, &pairs, self.spot_limits)
+            .spot(syntactic_implications, &fresh, self.spot_limits)
             .contains(&true)
         {
             return true;
         }
+        let pairs: Vec<_> = match batched.as_ref().map(|b| (b.complete, &b.truths)) {
+            Some((Some(true), _)) => return true,
+            Some((Some(false), checked)) => (survivors.iter())
+                .filter(|t| !checked.contains(*t))
+                .map(|truth| (truth, formula))
+                .collect(),
+            _ => survivors.iter().map(|truth| (truth, formula)).collect(),
+        };
         let limits = Limits {
             timeout: self.spot_limits.timeout.min(COMPLETE_CHECK_BUDGET),
             ..self.spot_limits
@@ -220,6 +354,24 @@ impl<B: Backend> Oracle<B> {
         }
     }
 
+    /// One exec of `check` over a batch's `pairs`, or `None` if it failed,
+    /// so that each query falls back to its own exec.
+    fn spot_batch(
+        &mut self,
+        check: Check,
+        pairs: &[(&Formula, &Formula)],
+        limits: Limits,
+    ) -> Option<Vec<bool>> {
+        self.counters.spot_calls += 1;
+        let started = Instant::now();
+        let proved = check(pairs, self.backend.semantics(), limits);
+        self.counters.spot_time += started.elapsed();
+        if proved.is_err() {
+            self.counters.spot_errors += 1;
+        }
+        proved.ok()
+    }
+
     /// One `ltlfilt` exec of `check` over `pairs`, with "unknown" read as
     /// nothing proved. No exec for an empty batch.
     fn spot(&mut self, check: Check, pairs: &[(&Formula, &Formula)], limits: Limits) -> Vec<bool> {
@@ -228,7 +380,10 @@ impl<B: Backend> Oracle<B> {
         }
         self.counters.spot_calls += 1;
         let semantics = self.backend.semantics();
-        check(pairs, semantics, limits).unwrap_or_else(|_| {
+        let started = Instant::now();
+        let proved = check(pairs, semantics, limits);
+        self.counters.spot_time += started.elapsed();
+        proved.unwrap_or_else(|_| {
             self.counters.spot_errors += 1;
             vec![false; pairs.len()]
         })
@@ -402,6 +557,43 @@ mod tests {
         // A truth Spot cannot prove implies the stored one does not evict it.
         assert_eq!(oracle.check(&f("F !a")), Verdict::Holds);
         assert_eq!(truths(&oracle), [f("a & !b"), f("F !a")]);
+    }
+
+    #[test]
+    fn a_batch_gives_the_verdicts_of_one_query_at_a_time_in_fewer_execs() {
+        if !have_ltlfilt("a_batch_gives_the_verdicts_of_one_query_at_a_time_in_fewer_execs") {
+            return;
+        }
+        // The rules prove `a | X b` from `a & !b`, only the complete check
+        // proves `G !b` from STRONG, `F !a` and `X !a` need the back end,
+        // `G a` fails there and `X a` then fails on its lasso; the rest
+        // repeat earlier queries.
+        let queries: Vec<Formula> = ["a | X b", "G !b", "F !a", "G a", "X a", "a | X b", "X !a"]
+            .into_iter()
+            .map(f)
+            .collect();
+        let (mut one, mut batch) = (oracle(), oracle());
+        for oracle in [&mut one, &mut batch] {
+            assert_eq!(oracle.check(&f("a & !b")), Verdict::Holds);
+            assert_eq!(oracle.check(&f(STRONG)), Verdict::Holds);
+        }
+        let before = one.counters().spot_calls;
+        let alone: Vec<Verdict> = queries.iter().map(|q| one.check(q)).collect();
+        assert_eq!(batch.check_all(&queries), alone);
+        let (one, batch) = (one.counters(), batch.counters());
+        for (a, b) in [
+            (one.memo_hits, batch.memo_hits),
+            (one.lasso_hits, batch.lasso_hits),
+            (one.implication_hits, batch.implication_hits),
+            (one.backend_calls, batch.backend_calls),
+        ] {
+            assert_eq!(a, b, "{one:?} against {batch:?}");
+        }
+        assert_eq!(one.implication_hits, 2);
+        assert!(
+            batch.spot_calls - before < one.spot_calls - before,
+            "{one:?} against {batch:?}"
+        );
     }
 
     fn have_ltlfilt(test: &str) -> bool {
