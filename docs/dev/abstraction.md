@@ -51,16 +51,16 @@ The back end is now half of a 2016 run, and `support` halves it on 105. On 106 a
 
 ## Whole searches on 2016 problem 107
 
-RERS 2016 problem 107 is the largest model in the corpus, and one back-end call on it took a median of 39.7 s with `tuned`. Its 11 instances ran with `tuned` and `tuned-support` at 30 × 40, seeds 1 to 8, on av3 (seeds 1 to 5) and av2 (seeds 6 to 8), build `c86f4c9`, 3 to 8 jobs. A pair is always on one host. The first pass allowed 3600 s per run, and the 12 runs that reached it ran again with 14,400 s, 3 at a time. 87 pairs have finished, and all 87 took the same course. `support` gave a ratio of 0.432 (p = 0.00098, the smallest p that 11 instances allow, 11 of 11 faster). Per instance the ratio ran from 0.162 on p2 to 0.785 on p5, and per pair from 0.045 to 0.993.
+RERS 2016 problem 107 is the largest model in the corpus, and one back-end call on it took a median of 38.0 s with `tuned`. Its 11 instances ran with `tuned` and `tuned-support` at 30 × 40, seeds 1 to 10, on av3 (seeds 1 to 5, 9 and 10) and av2 (seeds 6 to 8), build `c86f4c9`, 3 to 8 jobs. A pair is always on one host. The first pass allowed 3600 s per run, and the 12 runs that reached it ran again with 14,400 s, 3 at a time. All 110 pairs finished, and all 110 took the same course. `support` gave a ratio of 0.417 (p = 0.00098, the smallest p that 11 instances allow, 11 of 11 faster). Per instance the ratio ran from 0.146 on p11 to 0.731 on p5, and per pair from 0.045 to 0.993.
 
 | Arm | Wall | Back end | Back-end calls | Per call |
 |---|---|---|---|---|
-| `tuned` | 2048.2 s | 1868.8 s | 48 | 39.7 s |
-| `tuned-support` | 826.5 s | 680.8 s | 48 | 16.1 s |
+| `tuned` | 1957.1 s | 1824.4 s | 48 | 38.0 s |
+| `tuned-support` | 759.9 s | 644.2 s | 48 | 14.1 s |
 
-The back end is 91% of a `tuned` run on 107, so the saving on the back end shows almost in full in the wall time. M̂ proved a median of 60% of each instance's back-end queries, against 57% on 105, and the abstract checks cost a median of 0.11 s per run. The counter never made the search wait.
+The back end is 93% of a `tuned` run on 107, so the saving on the back end shows almost in full in the wall time. M̂ proved a median of 60% of each instance's back-end queries, against 57% on 105, and the abstract checks cost a median of 0.11 s per run. The median run never waited on the counter, and the longest wait was 7.0 s.
 
-The reruns are the longest searches. 7 `tuned` runs took more than 3600 s, from 3,751 s to 4,251 s, and their `support` runs took 608 s to 3,761 s. Without the reruns the ratio was 0.414 over 77 pairs. One pair, p17 seed 5, is still running.
+The reruns are the longest searches. 7 `tuned` runs took more than 3600 s, from 3,751 s to 4,251 s, and their `support` runs took 608 s to 3,761 s. Over seeds 1 to 8, the ratio was 0.414 without the reruns (77 pairs) and 0.432 with them (87 pairs).
 
 ## Replays of the back end
 
@@ -82,4 +82,4 @@ Four changes on this branch follow from that. The counter's monoid rows are cut 
 
 ## Decisions
 
-`support` is the policy to use with the explicit back end on RERS: it is never slower on the small problems, a fifth faster on the large ones at 30 × 40, and 2.3 times faster on 2016 107, where the back end is nearly all of a run. Refinement does not pay on these models, since the components a query does not mention rarely decide it, and a kept set that grows towards M makes every later abstract check cost nearly as much as M. `shared`, `support-refined` and `ladder` stay in the code for the measurements here; a second use would justify keeping them.
+`support` is the policy to use with the explicit back end on RERS: it is never slower on the small problems, a fifth faster on the large ones at 30 × 40, and 2.4 times faster on 2016 107, where the back end is nearly all of a run. Refinement does not pay on these models, since the components a query does not mention rarely decide it, and a kept set that grows towards M makes every later abstract check cost nearly as much as M. `shared`, `support-refined` and `ladder` stay in the code for the measurements here; a second use would justify keeping them.
