@@ -49,6 +49,19 @@ After the Spot batches of `ca5ec52` ("Batches of queries" in `oracle.md`), the s
 
 The back end is now half of a 2016 run, and `support` halves it on 105. On 106 and 2018 101 it saves less: M̂ proved a median of 56% of the back-end queries on 105, 35% on 106 and 23% on 2018 101, and every other query pays for M after M̂. The rest of the search, outside the oracle and the wait on the counter, is under 4.1 s per run in every row.
 
+## Whole searches on 2016 problem 107
+
+RERS 2016 problem 107 is the largest model in the corpus, and one back-end call on it took a median of 39.7 s with `tuned`. Its 11 instances ran with `tuned` and `tuned-support` at 30 × 40, seeds 1 to 8, on av3 (seeds 1 to 5) and av2 (seeds 6 to 8), build `c86f4c9`, 3 to 8 jobs, 3600 s per run. A pair is always on one host. 77 pairs finished, and all 77 took the same course. `support` gave a ratio of 0.414 (p = 0.00098, the smallest p that 11 instances allow, 11 of 11 faster). Per instance the ratio ran from 0.160 on p11 to 0.747 on p5, and per pair from 0.045 to 0.993.
+
+| Arm | Wall | Back end | Back-end calls | Per call |
+|---|---|---|---|---|
+| `tuned` | 1983.8 s | 1825.2 s | 47 | 39.7 s |
+| `tuned-support` | 817.9 s | 676.4 s | 47 | 17.0 s |
+
+The back end is 92% of a `tuned` run on 107, so the saving on the back end shows almost in full in the wall time. M̂ proved a median of 60% of each instance's back-end queries, against 56% on 105, and the abstract checks cost a median of 0.11 s per run. The counter never made the search wait.
+
+12 runs on av3 reached 3600 s and are missing from the pairs, so the ratio above leaves out the longest searches. 10 of them are the two runs of 5 pairs: p11 and p18 seed 2, p17 seeds 2 and 5, and p5 seed 4. The other 2 are `tuned` runs of p17, seeds 3 and 4, whose `support` runs finished in 947 s and 379 s. The 12 rerun with a limit of 14,400 s.
+
 ## Replays of the back end
 
 `examples/abstraction_replay.rs` replays the queries one `tuned` search sent to the back end, logged with `search_bench --log-queries`, through `Explicit` and each policy, with each negation translated once outside the timers. Over 198 logs (66 instances, seeds 1 to 3, 30 × 40), the product time of `support` relative to `Explicit` was 0.403 on 105, 0.613 on 106 and 0.595 on 2018 101. Before `c86f4c9`, which memoises the chaos sends of each abstract state, `support` on 2018 101 had a ratio of 1.007. `ladder` replayed at 2.58 on 2018 101 and `shared` at 1.85.
@@ -69,4 +82,4 @@ Two changes on this branch follow from that. The counter's monoid rows are cut t
 
 ## Decisions
 
-`support` is the policy to use with the explicit back end on RERS: it is never slower on the small problems and a fifth faster on the large ones at 30 × 40. Refinement does not pay on these models, since the components a query does not mention rarely decide it, and a kept set that grows towards M makes every later abstract check cost nearly as much as M. `shared`, `support-refined` and `ladder` stay in the code for the measurements here; a second use would justify keeping them.
+`support` is the policy to use with the explicit back end on RERS: it is never slower on the small problems, a fifth faster on the large ones at 30 × 40, and 2.4 times faster on 2016 107, where the back end is nearly all of a run. Refinement does not pay on these models, since the components a query does not mention rarely decide it, and a kept set that grows towards M makes every later abstract check cost nearly as much as M. `shared`, `support-refined` and `ladder` stay in the code for the measurements here; a second use would justify keeping them.
