@@ -322,7 +322,29 @@ AutoFlight's wall time halved, and the search still waits on the counter for 82%
 
 Three ideas were measured and left out. A cache keyed on the whole automaton would have saved 0.27 s of 55.7 s on a partial AutoFlight replay, as "Interned rows" found on abp4. Pruning the states that reach no accepting cycle saves nothing, since in every profiled count over 1 s every state was live, and `letters()` already drops edges into dead states. Blocks of 16 or 32 rows were slower than 8, as above.
 
-What remains is the steps of relations and the closures, in about equal parts, on monoids of up to 2,233,707 relations in the corpus. A smaller monoid needs a smaller automaton or fewer letters, which is a change to the count rather than to its implementation.
+What remains is the steps of relations and the closures, in about equal parts, on monoids of up to 2,233,707 relations in the corpus. "Rows cut to accepting components" below makes the monoid smaller for the same automaton and letters.
+
+### Rows cut to accepting components
+
+Plane 1 + i of row p of a relation holds the states that a run from p reaches while it sees acceptance set i. Most of those bits never decide a count. A relation's accepting states come from cycles in its graph, a cycle of the graph is a cycle of runs on the automaton, and such a cycle stays inside one strongly connected component. Only edges inside an *accepting component*, an SCC whose internal edges carry every set, can therefore make a cycle accept. Two relations that differ only in marks outside those components give the same counts, but the monoid interns them apart.
+
+The cut keeps, in planes 1 + i of row p, only the states of p's accepting component, and a row whose state is in no accepting component keeps no marks. Each row carries the component as one extra word, so rows of different components are interned apart. The cut is a homomorphism. A run from p that sees set i and ends in p's component passed only through that component, so the cut row of v·a follows from the cut row of v and a, and the monoid of cut rows is the image of the old one. `MONOID_BYTES` keeps its formula and leaves the tag word out of it. A unit test compares the counts with and without the cut on 400 random automata of 1 to 8 states, with two acceptance sets marked at random on edges and states, and fails if the cut is replaced by one that drops every mark.
+
+The corpus here is one dump per instance of the abstraction campaign: seed 1 of each of its 66 RERS 2016 and 2018 searches, replayed by `count_bench` with `ltl2tgba -D`. Both builds ran on av3, the two builds of each dump at the same time and three dumps at once, at a load average of 7 to 8 on 32 cores. In process excludes `ltl2tgba`.
+
+| Dump | Before: count time | Before: in process | After: count time | After: in process | Failed counts |
+|---|---|---|---|---|---|
+| RERS 2018 101 p13 | 182.2 s | 129.2 s | 151.7 s | 101.6 s | 20 → 13 |
+| RERS 2016 104 p16 | 48.4 s | 42.7 s | 27.1 s | 17.5 s | 0 → 0 |
+| RERS 2016 104 p12 | 13.2 s | 9.5 s | 13.4 s | 9.7 s | 2 → 0 |
+| RERS 2016 106 p16 | 10.1 s | 7.0 s | 7.5 s | 4.3 s | 0 → 0 |
+| RERS 2016 104 p15 | 10.7 s | 6.8 s | 6.1 s | 2.3 s | 0 → 0 |
+| RERS 2018 101 p7 | 8.2 s | 5.4 s | 3.3 s | 0.5 s | 0 → 0 |
+| All 66 dumps | 366.6 s | 216.8 s | 296.4 s | 145.3 s | 22 → 13 |
+
+The time in process fell by a third over the corpus, and on 51 of the 66 dumps. RERS 2018 101 p7 fell 11×, and the relations of its monoids, summed over its counts, from 2,170,296 to 109,657. RERS 2016 104 p16 fell from 6.44 to 1.73 million relations. Every count that finished in both builds agreed to a relative 8.3 × 10⁻¹⁵. Nine counts that passed a bound before now finish, and no count fails that finished before, so a seeded search that met one of those nine takes a different path after the change. The rest of RERS 2018 101 p13 is its 13 failed counts and the monoids just under the bounds, which the cut shrinks less.
+
+**Other translations.** The count depends only on the language, so any `ltl2tgba` option that keeps it gives the same count, and the same 66 dumps ran under six option sets before the cut (av3, one dump at a time). Every count agreed to a relative 3.5 × 10⁻¹⁰. The totals of count time were 309 s for `-D`, 307 s for `-D -S`, 355 s for the default options, 596 s for `--medium`, 828 s for `-D --low` and 3,715 s for `--low --any`. `--medium` translated in 84 s against 130 s for `-D` and was faster on 62 of the 66 dumps, by about 30% without RERS 2018 101 p13, but took 3 to 5 times as long on that dump, whose counts that fail in both arms take longer to fail. In a later replay of the six heaviest dumps with the cut, that dump took 451 s in process under `--medium` against 88 s under `-D`. The same states and letters can give monoids up to 60 times apart under two translations, so the state count of an automaton does not predict its cost, and `-D` stays.
 
 ## The output gate
 
