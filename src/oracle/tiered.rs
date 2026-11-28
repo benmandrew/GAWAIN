@@ -95,10 +95,12 @@ pub struct Oracle<B> {
     batch: HashMap<Formula, Batched>,
 }
 
-/// The execs of a batch for one query: the truths it was checked
-/// against, whether the rules proved one of them implies it, and what the
-/// complete check found when the rules did not, if it ran.
+/// The checks of a batch for one query: the index of the first stored
+/// lasso it may violate, the truths it was checked against, whether the rules proved
+/// one of them implies it, and what the complete check found when the
+/// rules did not, if it ran.
 struct Batched {
+    lassos: usize,
     truths: HashSet<Formula>,
     proved: bool,
     complete: Option<bool>,
@@ -185,9 +187,18 @@ impl<B: Backend> Oracle<B> {
         verdicts
     }
 
-    /// Fills [`Oracle::batch`] for the queries of `formulas` that tiers 0
-    /// and 1 do not answer now.
+    /// Fills [`Oracle::batch`] for the queries of `formulas` that tier 0
+    /// does not answer now. Every query gets an entry, so that
+    /// [`Oracle::check`] skips the lassos already checked: those it
+    /// satisfied, up to the one that refutes it.
     fn prefetch(&mut self, formulas: &[Formula]) {
+        let lassos = self.lassos.lassos().len();
+        let checked_only = |lassos| Batched {
+            lassos,
+            truths: HashSet::new(),
+            proved: false,
+            complete: None,
+        };
         let mut queries: Vec<(Formula, &Formula, Vec<Formula>)> = Vec::new();
         let mut seen = HashSet::new();
         for formula in formulas {
@@ -196,20 +207,28 @@ impl<B: Backend> Oracle<B> {
                 continue;
             }
             let started = Instant::now();
-            let refuted = self.lassos.refutes(formula).is_some();
+            let refuter = self.lassos.first_violation(formula, 0);
             self.counters.lasso_time += started.elapsed();
-            if !refuted {
-                let truths = self.truths.may_imply(formula).cloned().collect();
-                queries.push((key, formula, truths));
+            match refuter {
+                Some(i) => drop(self.batch.insert(key, checked_only(i))),
+                None => {
+                    let truths = self.truths.may_imply(formula).cloned().collect();
+                    queries.push((key, formula, truths));
+                }
             }
         }
         let pairs: Vec<_> = (queries.iter())
             .flat_map(|(_, formula, truths)| truths.iter().map(move |t| (t, *formula)))
             .collect();
-        if pairs.is_empty() {
-            return;
-        }
-        let Some(proved) = self.spot_batch(syntactic_implications, &pairs, self.spot_limits) else {
+        let rules = match pairs.is_empty() {
+            true => None,
+            false => self.spot_batch(syntactic_implications, &pairs, self.spot_limits),
+        };
+        let Some(proved) = rules else {
+            // Nothing checked by Spot: each query keeps only its lassos.
+            for (key, _, _) in queries {
+                self.batch.insert(key, checked_only(lassos));
+            }
             return;
         };
         let mut proved = proved.into_iter();
@@ -246,6 +265,7 @@ impl<B: Backend> Oracle<B> {
             self.batch.insert(
                 key,
                 Batched {
+                    lassos,
                     truths,
                     proved,
                     complete,
@@ -263,8 +283,9 @@ impl<B: Backend> Oracle<B> {
             return verdict.clone();
         }
         let started = Instant::now();
+        let checked = self.batch.get(&key).map_or(0, |b| b.lassos);
         let refuted = match self.cheap_tiers {
-            true => self.lassos.refutes(formula).cloned(),
+            true => self.lassos.refutes_from(formula, checked).cloned(),
             false => None,
         };
         self.counters.lasso_time += started.elapsed();
