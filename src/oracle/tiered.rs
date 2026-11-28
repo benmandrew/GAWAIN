@@ -93,6 +93,10 @@ pub struct Oracle<B> {
     /// What [`Oracle::check_all`]'s Spot execs found, by canonical query,
     /// while its queries run.
     batch: HashMap<Formula, Batched>,
+    /// The truths [`Oracle::check_all`] learned from the back end, whose
+    /// evictions wait for one exec at the end of the batch; `None` outside
+    /// a batch.
+    learned: Option<Vec<Formula>>,
 }
 
 /// The checks of a batch for one query: the index of the first stored
@@ -120,6 +124,7 @@ impl<B: Backend> Oracle<B> {
             counters: Counters::default(),
             cheap_tiers: true,
             batch: HashMap::new(),
+            learned: None,
         }
     }
 
@@ -181,9 +186,13 @@ impl<B: Backend> Oracle<B> {
     pub fn check_all(&mut self, formulas: &[Formula]) -> Vec<Verdict> {
         if self.cheap_tiers {
             self.prefetch(formulas);
+            self.learned = Some(Vec::new());
         }
         let verdicts = formulas.iter().map(|f| self.check(f)).collect();
         self.batch.clear();
+        if let Some(learned) = self.learned.take() {
+            self.evict_implied(&learned);
+        }
         verdicts
     }
 
@@ -363,13 +372,33 @@ impl<B: Backend> Oracle<B> {
     /// rewriting rules prove it implies. A stored truth that the new one
     /// implies but the rules miss stays: that costs a larger store and never
     /// a wrong answer.
+    /// Within [`Oracle::check_all`] the drop waits for the end of the batch.
     fn learn_truth(&mut self, truth: &Formula) {
-        let implied: Vec<Formula> = self.truths.may_be_implied_by(truth).cloned().collect();
-        let pairs: Vec<_> = implied.iter().map(|weaker| (truth, weaker)).collect();
-        let proved = self.spot(syntactic_implications, &pairs, self.spot_limits);
         self.truths.insert(truth.clone());
-        for (weaker, proved) in implied.iter().zip(proved) {
-            if proved {
+        match &mut self.learned {
+            Some(learned) => learned.push(truth.clone()),
+            None => self.evict_implied(std::slice::from_ref(truth)),
+        }
+    }
+
+    /// One exec of the rules over each of `learned` against the stored
+    /// truths it may imply, then drops each one proved implied. A pair whose
+    /// stronger truth is already dropped is skipped, so two equivalent
+    /// truths never drop each other.
+    fn evict_implied(&mut self, learned: &[Formula]) {
+        let pairs: Vec<(Formula, Formula)> = learned
+            .iter()
+            .flat_map(|truth| {
+                self.truths
+                    .may_be_implied_by(truth)
+                    .map(move |weaker| (truth.clone(), weaker.clone()))
+            })
+            .collect();
+        let refs: Vec<_> = pairs.iter().map(|(s, w)| (s, w)).collect();
+        let proved = self.spot(syntactic_implications, &refs, self.spot_limits);
+        let mut dropped = HashSet::new();
+        for ((stronger, weaker), proved) in pairs.iter().zip(proved) {
+            if proved && !dropped.contains(stronger) && dropped.insert(weaker.clone()) {
                 self.truths.remove(weaker);
             }
         }
@@ -613,6 +642,30 @@ mod tests {
         assert_eq!(one.implication_hits, 2);
         assert!(
             batch.spot_calls - before < one.spot_calls - before,
+            "{one:?} against {batch:?}"
+        );
+    }
+
+    #[test]
+    fn a_batch_evicts_the_truths_it_learns_in_one_exec() {
+        if !have_ltlfilt("a_batch_evicts_the_truths_it_learns_in_one_exec") {
+            return;
+        }
+        // Each query goes to the back end and holds, and implies the one
+        // before it.
+        let queries: Vec<Formula> = ["a | b", "a & !b", "a & !b & X !a"]
+            .into_iter()
+            .map(f)
+            .collect();
+        let (mut one, mut batch) = (oracle(), oracle());
+        let alone: Vec<Verdict> = queries.iter().map(|q| one.check(q)).collect();
+        assert_eq!(batch.check_all(&queries), alone);
+        assert_eq!(truths(&batch), [f("a & !b & X !a")]);
+        assert_eq!(truths(&batch), truths(&one));
+        assert_eq!(batch.counters().backend_calls, 3);
+        let (one, batch) = (one.counters(), batch.counters());
+        assert!(
+            batch.spot_calls < one.spot_calls,
             "{one:?} against {batch:?}"
         );
     }
