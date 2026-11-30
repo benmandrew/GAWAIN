@@ -25,6 +25,16 @@ net_share_non and net_share_imp, the net share under PEREDUR's two
 readings of an undecided pair (net_share_readings), and the report gives
 both readings and whether the verdict holds under each.
 
+The pooled share is undefined where a side found no repair on any seed;
+graded-instances.csv names that side in empty_side, and each report block
+counts the instances it leaves out. Beside it stands the per-run net share
+(per_run_share): seed by seed, each arm's repairs of that seed alone are
+reduced to a maximal set and the two compared, and the instance's figure
+is the mean over seeds. net_share_run averages the run_seeds_both seeds
+where both arms found a repair; net_share_run_signed averages every seed,
+scoring +1 where only the arm found one, -1 where only the baseline did
+and 0 where neither did. Both rows stay out of the Holm family.
+
 Strength follows PEREDUR. Each arm's repairs of an instance are pooled over
 its seeds and reduced to a maximal set: the strongest repairs, those that no
 other pooled repair strictly implies, one per equivalence class. The net
@@ -42,8 +52,10 @@ the rest.
 
 Every implication verdict is cached in OUT/implications.json, so a rerun
 over a growing sweep asks Spot only about new pairs and undecided LTLf
-pairs, which earlier runs asked through `ltlfilt --from-ltlf`. `--jobs J` (default 1)
-compares J instances at once.
+pairs, which earlier runs asked through `ltlfilt --from-ltlf`. The cache is
+read and written in pieces, with its formulas interned, so a cache of 2 GB
+loads in about 2 GB of memory. `--jobs J` (default 1) compares J instances
+at once.
 
 usage: graded_stats.py DIR OUT [--baseline binary] [--runs runs] [--jobs J]
 """
@@ -74,11 +86,38 @@ CACHE = {}
 LOCK = threading.Lock()
 
 
-def load_cache(path):
+def iter_cache(path, chunk=1 << 24):
+    """The [finite, x, y, verdict] entries of a cache file, one at a time,
+    so that a cache of several GB never sits in memory as text."""
+    decoder = json.JSONDecoder()
+    with open(path) as f:
+        buf = f.read(chunk)
+        i = buf.index('[') + 1
+        while True:
+            while i < len(buf) and buf[i] in ' ,\n':
+                i += 1
+            if i < len(buf) and buf[i] == ']':
+                return
+            try:
+                entry, j = decoder.raw_decode(buf, i)
+            except json.JSONDecodeError:
+                more = f.read(chunk)
+                if not more:
+                    raise
+                buf, i = buf[i:] + more, 0
+                continue
+            yield entry
+            i = j
+
+
+def load_cache(path, want=None):
+    """Adds path's verdicts to CACHE, except undecided LTLf pairs, which are
+    asked again. With `want`, a predicate on (finite, x, y), only the pairs
+    it accepts. The formulas are interned, as each appears in many pairs."""
     if path.exists():
-        for finite, x, y, v in json.loads(path.read_text()):
-            if v is not None or not finite:
-                CACHE[(finite, x, y)] = v
+        for finite, x, y, v in iter_cache(path):
+            if (v is not None or not finite) and (want is None or want(finite, x, y)):
+                CACHE[(finite, sys.intern(x), sys.intern(y))] = v
 
 
 SAVED = [0.0]
@@ -90,10 +129,16 @@ def save_cache(path, every=0):
         if time.time() - SAVED[0] < every:
             return
         SAVED[0] = time.time()
-        items = [[*k, v] for k, v in CACHE.items()]
-    # Write then rename, so a run killed mid-save keeps the old cache.
+        items = list(CACHE.items())
+    # Write then rename, so a run killed mid-save keeps the old cache. The
+    # text is that of json.dumps over the whole list, written in pieces.
     tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(items))
+    with open(tmp, 'w') as f:
+        f.write('[')
+        for start in range(0, len(items), 100000):
+            f.write((', ' if start else '') + ', '.join(
+                json.dumps([*k, v]) for k, v in items[start:start + 100000]))
+        f.write(']')
     tmp.replace(path)
 
 
@@ -247,6 +292,75 @@ def strength(a, b, finite=False):
     """The sizes of the maximal sets of repair lists a and b, a's net share,
     and how many of the pairs compared were undecided."""
     return strength_readings(a, b, finite)[:4]
+
+
+def per_run_share(seed_pairs, finite=False):
+    """Net subsumption seed by seed. seed_pairs holds, per seed, the repair
+    lists (a, b) of the two arms on that seed; each side is reduced to its
+    own maximal set and the two compared, with no pooling over seeds.
+    Returns (both, n_both, signed): the mean share over the n_both seeds
+    where both arms found a repair (None when there are none), and the mean
+    over every seed with an empty side scored +1 when only a found a repair,
+    -1 when only b did and 0 when neither did. Every pair asked lies within
+    one seed's repairs, so a cache filled by strength_readings over the same
+    seeds answers them all."""
+    both, signed = [], []
+    for a, b in seed_pairs:
+        formulas = sorted(set(a) | set(b))
+        pairs = [(x, y) for x in formulas for y in formulas if x != y]
+        imp = dict(zip(pairs, implications(pairs, finite)))
+        ma, mb = maximal(sorted(set(a)), imp), maximal(sorted(set(b)), imp)
+        share = net_share(ma, mb, imp)
+        if share is not None:
+            both.append(share)
+        signed.append(share if share is not None else float(bool(ma)) - float(bool(mb)))
+    return (statistics.mean(both) if both else None, len(both),
+            statistics.mean(signed) if signed else None)
+
+
+def empty_side(a, b):
+    """Which side of a pooled comparison found no repair on any seed:
+    'arm', 'baseline', 'both' or '' when both found one."""
+    return {(True, True): '', (False, True): 'arm', (True, False): 'baseline',
+            (False, False): 'both'}[(bool(a), bool(b))]
+
+
+def read_runs(runs_dir, names, phis=None):
+    """{(instance, arm): {seed: repairs}} from runs_dir/*.json, with the
+    repairs as the runs list them, for the instances named in `names`; runs
+    of any other instance are skipped. With a dict `phis`, each instance's
+    φ as its runs record it goes there too: instances.tsv leaves φ empty for
+    MCC, whose properties come from the model's XML."""
+    by = defaultdict(dict)
+    for path in sorted(Path(runs_dir).glob('*.json')):
+        try:
+            name, arm, seed = parse_run_name(path.stem, names)
+        except KeyError:
+            continue
+        r = json.loads(path.read_text())
+        by[(name, arm)][int(seed)] = r['repairs']
+        if phis is not None:
+            phis[name] = r['phi']
+    return by
+
+
+def best_repair(repairs):
+    """The repair a run ranks first: the highest semantic similarity, then
+    the highest syntactic, then the first listed."""
+    return max(repairs, key=lambda x: (x.get('semantic') or 0, x.get('similarity') or 0))
+
+
+def describe(d):
+    """One line of PEREDUR's paired statistics over the differences d: n,
+    median, mean, Hodges-Lehmann shift [exact 95% CI], exact signed-rank p,
+    rank-biserial r and the signs."""
+    if not d:
+        return 'n=0'
+    est, lo, hi = hodges_lehmann(d)
+    signs = f'{sum(x > 0 for x in d)}/{sum(x < 0 for x in d)}/{sum(x == 0 for x in d)}'
+    return (f'n={len(d)} median {fmt(statistics.median(d))} mean {fmt(statistics.mean(d))} '
+            f'HL {fmt(est)} [{fmt(lo)}, {fmt(hi)}] p={wilcoxon_exact(d):.2g} '
+            f'r_rb {fmt(rank_biserial(d), 2)} signs {signs}')
 
 
 def summarise(rs):
@@ -420,7 +534,11 @@ def report(title, arm, baseline, pairs, rng):
           f'  {"mean":>12} {"HL shift [exact 95% CI]":>26} {"p exact":>8} {"p Holm":>7} {"r_rb":>6}')
     lines, ps = [], []
     readings = [('net subs (non)', 'net_share_non'), ('net subs (imp)', 'net_share_imp')]
-    for label, key in MEASURES + [('net subsumption', 'net_share')] + readings:
+    # Per-run net subsumption, over the seeds where both arms found a
+    # repair and over every seed with an empty side scored +1 or -1.
+    per_run = [('per-run net', 'net_share_run'), ('per-run net +-1', 'net_share_run_signed')]
+    extra = readings + per_run
+    for label, key in MEASURES + [('net subsumption', 'net_share')] + extra:
         if key.startswith('net_share'):
             got = [(0.0, p[key]) for p in pairs if p.get(key) is not None]
         else:
@@ -432,7 +550,7 @@ def report(title, arm, baseline, pairs, rng):
         cells = []
         # The reading rows draw from their own stream, so the bootstrap
         # intervals of every other row match the reports made before them.
-        draw = random.Random(SEED) if (label, key) in readings else rng
+        draw = random.Random(SEED) if (label, key) in extra else rng
         for xs in ([g[0] for g in got], [g[1] for g in got], d):
             lo, hi = bootstrap_median(xs, draw)
             cells.append(f'{fmt(statistics.median(xs))} [{fmt(lo)}, {fmt(hi)}]')
@@ -441,15 +559,15 @@ def report(title, arm, baseline, pairs, rng):
         signs = f'{sum(x > 0 for x in d)}/{sum(x < 0 for x in d)}/{sum(x == 0 for x in d)}'
         est, lo, hi = hodges_lehmann(d)
         exact = wilcoxon_exact(d)
-        # The two readings of undecided pairs restate net subsumption, so
-        # they stay out of the Holm family.
-        if (label, key) not in readings:
+        # The two readings of undecided pairs and the per-run shares restate
+        # net subsumption, so they stay out of the Holm family.
+        if (label, key) not in extra:
             ps.append(exact)
         lines.append((label, key, cells, d, signs, est, lo, hi, exact))
     adjusted = iter(holm(ps))
     verdicts = {}
     for label, key, cells, d, signs, est, lo, hi, exact in lines:
-        held = '' if key in ('net_share_non', 'net_share_imp') else f'{next(adjusted):7.4f}'
+        held = '' if (label, key) in extra else f'{next(adjusted):7.4f}'
         r = rank_biserial(d)
         print(f'{label:16} {cells[0]:>26} {cells[1]:>26} {cells[2]:>26} '
               f'{wilcoxon(d):7.4f} {signs:>9}  {"mean " + fmt(statistics.mean(d)):12} '
@@ -462,6 +580,11 @@ def report(title, arm, baseline, pairs, rng):
         word = {1: f'{arm} stronger', -1: f'{baseline} stronger', 0: 'no difference'}
         print(f'net subsumption under both readings of undecided pairs: '
               f'{word[verdicts["net_share_non"]] if both else "the readings disagree"}')
+    empty = [p['empty'] for p in pairs if p.get('empty')]
+    if empty:
+        print(f'net subsumption (pooled) leaves out {len(empty)} instances where a side found no '
+              f'repair on any seed: {arm} {empty.count("arm")}, {baseline} '
+              f'{empty.count("baseline")}, both {empty.count("both")}')
 
 
 def parse_run_name(stem, names):
@@ -521,23 +644,31 @@ def main(argv):
             [f for s in seeds for f in by[(name, arm)][s]['formulas']],
             [f for s in seeds for f in by[(name, baseline)][s]['formulas']],
             name in finite)
+        run = per_run_share([(by[(name, arm)][s]['formulas'], by[(name, baseline)][s]['formulas'])
+                             for s in seeds], name in finite)
         save_cache(cache, every=1800)
-        return result
+        return result + run
 
     with cf.ThreadPoolExecutor(int(argv[argv.index('--jobs') + 1])
                                if '--jobs' in argv else 1) as pool:
         strengths = list(pool.map(measure, jobs))
     save_cache(cache)
-    for (arm, name, seeds), (ma, mb, share, undecided, non, imp) in zip(jobs, strengths):
+    for (arm, name, seeds), got in zip(jobs, strengths):
+        ma, mb, share, undecided, non, imp, run, run_n, run_signed = got
+        empty = empty_side(*(any(by[(name, side)][s]['found'] for s in seeds)
+                             for side in (arm, baseline)))
         a = summarise([by[(name, arm)][s] for s in seeds])
         b = summarise([by[(name, baseline)][s] for s in seeds])
         rows.append({'instance': name, 'family': family[name], 'arm': arm,
                      'seeds': len(seeds), 'maximal': ma, 'baseline_maximal': mb,
                      'net_share': share, 'undecided_pairs': undecided, **a,
                      **{f'baseline_{k}': v for k, v in b.items()},
-                     'net_share_non': non, 'net_share_imp': imp})
+                     'net_share_non': non, 'net_share_imp': imp, 'empty_side': empty,
+                     'net_share_run': run, 'run_seeds_both': run_n,
+                     'net_share_run_signed': run_signed})
         compared[arm].append({'name': name, 'a': a, 'b': b, 'net_share': share,
-                              'net_share_non': non, 'net_share_imp': imp})
+                              'net_share_non': non, 'net_share_imp': imp, 'empty': empty,
+                              'net_share_run': run, 'net_share_run_signed': run_signed})
 
     for fname, data in (('graded-runs.csv', [{k: v for k, v in r.items() if k != 'formulas'}
                                              for r in runs]),

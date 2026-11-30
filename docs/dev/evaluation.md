@@ -193,6 +193,65 @@ python3 -I bench/diversity_stats.py --self-check
 
 **Validation.** On the 19 MCC instances of `runs-eval`, 8 enter. The net containment share has median 0.010, mean +0.104 and shift 0.077 [−0.060, 0.349] (p = 0.47, 4/3/1). B in A against A's control gives a shift of 0.020 (p = 0.38), and A in B against B's control −0.068 (p = 0.44). The mean containments are 0.963 for B in A and 0.859 for A in B, against controls of 0.942 and 0.934. The run took 5.7 s on 2 threads with the implication cache warm, and 0.1 to 1.0 s per instance. The other 11 stay out because on every split some half's maximal set holds 3 repairs or fewer. At 10 seeds the MCC set is too small to show a difference in diversity.
 
+## Statistics for repair mode
+
+Repair mode drops the output gate φ ⇒ φ'. A repair is then any φ' that holds on M, is not trivial and lies close to φ. Net subsumption and diversity still apply, because they compare repairs with each other. The scripts below add five figures for the repair-mode campaign, and none of them assumes that φ implies a repair. Each was checked on the 30-seed headline (`runs-30`, `tuned` against `mutation-tuned`), and each reproduces the earlier figure where one exists: the one-off analysis made for the paper critique, or `div-30`. The ψ comparison on trace sets is in "Repairs against ψ" in `docs/dev/trace-sets.md`.
+
+**Per-run net subsumption.** The pooled share of `bench/graded_stats.py` compares the maximal sets of all seeds together, so one good seed can decide it. The script now also compares the two arms seed by seed. Each arm's repairs of one seed are reduced to their maximal set, the two sets are compared, and the instance's figure is the mean over its seeds. `per-run net` averages the seeds where both arms found a repair. `per-run net +-1` averages every seed, with +1 where only the arm found a repair, −1 where only the baseline did and 0 where neither did. Both rows stay out of the Holm family, and the cache already holds every pair they need. The pooled share is undefined where a side found no repair on any seed, and such an instance used to be dropped without a word. The `empty_side` column now names the empty side, and each block prints how many instances it leaves out. The pooled figures are unchanged, instance by instance.
+
+| `runs-30`, tuned against mutation-tuned | Models | Trace sets |
+|---|---|---|
+| Pooled net subsumption | +0.533 [0.460, 0.619], 64/3/25 | +0.308 [0.230, 0.373], 79/15/25 |
+| Left out of the pooled share | 8 (mutation empty on 3, both on 5) | 7 (both empty) |
+| Per-run, seeds where both found a repair | +0.245 [0.189, 0.295], 68/14/7 | +0.183 [0.153, 0.214], 95/9/15 |
+| Per-run, an empty side scored ±1 | +0.283 [0.225, 0.338], 75/15/10 | +0.189 [0.160, 0.222], 95/9/22 |
+
+All four per-run results have p < 10⁻¹⁰. The model pass took 49 s with 2 jobs and 0.6 GB. The trace pass took 9.5 min and 1.8 GB at most, most of it spent asking `ltlf2dfa` again about the 253 LTLf pairs that stay undecided. The cache is now read and written in pieces, with its formulas interned, so the 1.9 GB trace cache loads in about as much memory as its file size.
+
+**Disjunct share.** A repair of the form φ ∨ χ keeps φ and adds the behaviour χ beside it. It is the cheapest way to make φ hold on M, so a high share of such repairs means shallow repairs. `bench/disjunct_stats.py` splits each distinct repair into its disjuncts with `bench/ltl_tree.py`. It counts the repair as φ ∨ χ when φ' ≡ φ ∨ χ for some candidate χ: the `or` of all its disjuncts but one, or a subformula of φ' or of one of its disjuncts. Equivalence is decided as φ ⇒ φ', χ ⇒ φ' and φ' ⇒ φ ∨ χ, with `graded_stats.py`'s implication route, so LTLf instances use `ltlf2dfa`. The earlier classifier asked whether some disjunct implies φ, which gives φ ∨ χ only when φ ⇒ φ'. The test here asks for the equivalence directly and finds a superset of what the earlier one found. The script reports each arm's share over every repair of every run, over distinct repairs and over the best repair of each run. It pairs the arms by instance on the per-instance shares.
+
+| Models, `runs-30` | GA | Mutation | Paired by instance (GA − mutation, 92 instances) |
+|---|---|---|---|
+| All repairs | 714 of 4,836 (14.8%) | 503 of 3,934 (12.8%) | HL −0.017 [−0.047, 0.010], p = 0.25, 32/33/27 |
+| Best repair of each run | 355 of 2,267 runs (15.7%) | 290 of 1,932 runs (15.0%) | HL −0.033 [−0.077, 0.010], p = 0.12, 22/29/41 |
+
+The earlier classifier counted 713 and 494. φ implies every repair in these runs, which predate repair mode, so the extra 1 and 9 come from the wider set of candidates. The model pass took 22 s with 3 jobs, asking Spot about every candidate. On the trace sets, under LTLf where the semantics is finite, the arms are level: 1,844 of 8,362 GA repairs (22.1%) against 1,962 of 8,687 (22.6%), per instance HL −0.006 [−0.022, 0.010] (p = 0.43, 43/59/17), and best repairs 23.4% against 24.7%, HL −0.017 [−0.035, 0.000] (p = 0.12). That pass took 18 min and 3.6 GB with 3 jobs, and left 34 pairs undecided.
+
+**Coverage of the union.** `bench/coverage_stats.py` pools each arm's repairs of an instance over the seeds all arms ran. It joins the pools of all arms and reduces the union to its maximal set U, the strongest repairs any arm found. An arm reaches a member of U when one of its repairs is equivalent to it or stronger, and its coverage is the share of U it reaches. The script takes two or more arms and tests every pair of them by instance. For arms that `graded_stats.py` has compared already, a copy of its cache answers every pair, and only the pairs among the run's formulas are loaded.
+
+| `runs-30`, GA against mutation | Models (95 instances) | Trace sets (119 instances) |
+|---|---|---|
+| Size of U | median 6, mean 11.5, max 73 | median 13, mean 19.1, max 113 |
+| GA coverage, mean and median | 0.805, 0.818 (full on 32, none on 0) | 0.653, 0.667 (full on 18, none on 2) |
+| Mutation coverage, mean and median | 0.429, 0.333 (full on 18, none on 14) | 0.592, 0.560 (full on 24, none on 3) |
+| Paired (GA − mutation) | HL +0.458 [0.333, 0.583], p < 10⁻¹⁰, 68/16/11 | HL +0.075 [−0.021, 0.187], p = 0.13, 58/39/22 |
+
+The other 5 model and 7 trace instances have no repair in either arm. With the stats cache copied in, the model pass asked Spot nothing and took 10 s. The trace pass took 5.2 min and 1.6 GB with 2 jobs, nearly all of it asking `ltlf2dfa` again about the 197 pairs that stay undecided. On the models the GA reaches most of the strongest known repairs and mutation fewer than half. On the trace sets the GA's lead in net subsumption does not carry over to coverage: each arm misses about a third of U.
+
+**Diversity at K = 1, 2 and 3.** `bench/diversity_stats.py --k` takes a list, by default `3,1,2`. The first K is the primary figure, with plain column names and the full report, as in PEREDUR. Each other K adds columns suffixed `_k1` and `_k2` and an `all` block. Every K draws its splits from a fresh stream seeded as the primary's, so each K gives what a run with that K alone gives, and K = 3 gives what the script gave before.
+
+| `runs-30`, net containment share, GA against mutation | Models | Trace sets |
+|---|---|---|
+| K = 3 (primary) | 34 enter, HL −0.042 [−0.105, 0.025], p = 0.19 | 68 enter, HL +0.053 [0.017, 0.107], p = 0.0032 |
+| K = 2 | 45 enter, HL −0.038 [−0.107, 0.035], p = 0.26 | 79 enter, HL +0.092 [0.044, 0.146], p = 0.0001 |
+| K = 1 | 59 enter, HL −0.029 [−0.085, 0.027], p = 0.37 | 97 enter, HL +0.126 [0.080, 0.176], p < 0.0001 |
+
+K = 3 matches `div-30` on both sets. A smaller K lets more instances enter, since a split needs more than K repairs per side, and it does not change a verdict: the models stay level and the GA's repairs stay more spread on the trace sets. On the trace sets mutation's region covers the GA's repairs less than its own control at every K (HL −0.046, −0.078 and −0.079 for K = 3, 2 and 1, all Holm p < 0.001). The passes took 38 s on the models and 6.3 min on the trace sets with 2 jobs.
+
+**More BEEM instances.** `bench/beem/search_models.py --any-twin` drops the rule that φ holds on the correct twin. It keeps every erroneous variant where φ and ¬φ both fail, which adds the 61 pairs where φ fails on both variants to the 20 of the headline, 81 in all. The list is `bench/results/beem-pairs-any-twin.tsv`, in the format of `pairs.tsv` with the model paths relative to OUT. No search has run on the 61. The 20 pairs it shares with the headline have the same atoms and φ. The 81 come from 11 models, with at most 4 pairs per model and property. By shape, 22 are `GF p`, 33 the response `G (p -> F q)`, 21 `G (!p -> F p)` and 5 ordering properties, against 15, 4 and 0 and 1 among the 20 (`bench/notes/beem.md`).
+
+**Commands.** Run these in `nix develop`, which supplies Spot 2.15.1 and `ltlf2dfa`. `RUNS2` holds links to the `tuned` and `mutation-tuned` runs only, so that `graded_stats.py` and `diversity_stats.py` compare only those two. The trace-set passes take `bench/data/eval-traces` and its stats directory in place of `bench/data/eval`.
+
+```
+python3 -I bench/graded_stats.py bench/data/eval OUT --runs RUNS2 --baseline mutation-tuned --jobs 2
+python3 -I bench/disjunct_stats.py bench/data/eval OUT --runs runs-30 --arms tuned,mutation-tuned --jobs 3
+cp bench/data/eval/stats-30-mutation-tuned/implications.json OUT/
+python3 -I bench/coverage_stats.py bench/data/eval OUT --runs runs-30 --arms tuned,mutation-tuned --jobs 2
+python3 -I bench/diversity_stats.py bench/data/eval OUT --runs RUNS2 --baseline mutation-tuned --jobs 2 --k 3,1,2
+python3 -I bench/beem/search_models.py bench/data/beem/data bench/results/beem-verdicts.csv OUT --any-twin
+sed "s|OUT/||" OUT/pairs.tsv > bench/results/beem-pairs-any-twin.tsv
+```
+
 ## Paper protocol
 
 The paper follows the protocol of PEREDUR's `evaluation.tex` (`~/projects/writing/peredur-paper/paper/`). It uses 30 seeds per subject, pairs results by subject, and tests them with the exact Wilcoxon signed-rank test, the Hodges–Lehmann (HL) shift and its exact 95% interval. Holm's correction applies within each research question, and undecided implication pairs are scored both ways. Diversity is the net containment share of "Diversity" above, with a 15/15 seed split of one arm as the control. The runs live under `~/aragon/next` on av2 and av3, and the tables in `bench/results/paper-*`. Signs read higher/lower/equal for the first arm.

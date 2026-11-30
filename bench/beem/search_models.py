@@ -3,6 +3,9 @@
 
 The 20 pairs are those of bench/results/beem-verdicts.csv where phi fails
 on the erroneous variant and holds on its correct twin (bench/notes/beem.md).
+With --any-twin the twin's verdict is not asked, which adds the 61 pairs
+where phi fails on both variants: 81 in all. Each still has !phi failing on
+the erroneous variant, so neither phi nor !phi is a model invariant there.
 For each, OUT/<instance>-<property>/model.pml holds dve.py's flat Promela
 with one shadow bit per proposition `a`: `a_a` is set to the proposition's
 value at the end of every d_step, including the initialising one, and
@@ -12,7 +15,7 @@ as a variable compared with a constant, and its stepwise mode
 name, model, atoms and phi, one pair per line, in the formula syntax of the
 Rust crate.
 
-usage: search_models.py BEEM_DATA VERDICTS_CSV OUT
+usage: search_models.py BEEM_DATA VERDICTS_CSV OUT [--any-twin]
 """
 import csv
 import re
@@ -25,14 +28,16 @@ import dve  # noqa: E402
 OPS = {'G', 'F', 'U', 'R', 'X', 'W', 'true', 'false'}
 
 
-def pairs(verdicts):
-    """The (row of the erroneous variant) for each of the 20 pairs."""
+def pairs(verdicts, any_twin=False):
+    """The (row of the erroneous variant) for each of the 20 pairs, or of
+    the 81 with any_twin."""
     rows = list(csv.DictReader(open(verdicts)))
     by = {(r['instance'], r['property'], r['variant']): r for r in rows}
     for (inst, prop, variant), r in by.items():
         twin = by.get((inst, prop, 'correct'))
         if (variant == 'error' and r['verdict'] == 'FALSE'
-                and r['neg_verdict'] == 'FALSE' and twin and twin['verdict'] == 'TRUE'):
+                and r['neg_verdict'] == 'FALSE' and twin
+                and (any_twin or twin['verdict'] == 'TRUE')):
             yield r
 
 
@@ -65,11 +70,13 @@ def shadowed(pml, aps):
     return '\n'.join(out) + '\n'
 
 
-def main(data, verdicts, out):
+def main(data, verdicts, out, *flags):
+    if set(flags) - {'--any-twin'}:
+        raise SystemExit(__doc__)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     lines = []
-    for r in pairs(verdicts):
+    for r in pairs(verdicts, '--any-twin' in flags):
         model = r['instance'].split('.')[0]
         pml, _, aps = dve.instance(data, model, dve.parse_params(r['params']))
         phi = formula(r['formula'], aps)
