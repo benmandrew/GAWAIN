@@ -1,7 +1,8 @@
 //! End-to-end tests of the instance classes with nuXmv: `classify` on a
 //! small model, and the `weaken` binary's exit status, for a proper, a
 //! degenerate and an already-true property. Then the initial-state
-//! predicate on nuXmv, and the gate dropping a repair that it implies.
+//! predicate on nuXmv, and the gate dropping a repair that it implies and,
+//! on a degenerate instance, ¬φ and a repair that implies it.
 //!
 //! Each test skips, with a reason on stderr, when a tool is missing.
 
@@ -12,11 +13,12 @@ use std::process::Command;
 use std::time::Duration;
 
 use common::{have, parse};
+use gawain::count::Counter;
 use gawain::instance::{classify, initial, Instance};
 use gawain::ltl::Formula;
 use gawain::oracle::nuxmv::Nuxmv;
 use gawain::oracle::process::Limits;
-use gawain::oracle::{Oracle, Verdict, Words};
+use gawain::oracle::{Oracle, Semantics, Verdict, Words};
 use gawain::search::{gate, Scored};
 
 const LIMITS: Limits = Limits {
@@ -122,7 +124,7 @@ DEFINE p := x;
 #[test]
 fn the_gate_drops_a_repair_true_at_the_start_only_with_init() {
     let test = "the_gate_drops_a_repair_true_at_the_start_only_with_init";
-    if !have(&["nuXmv", "ltlfilt"], test) {
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
         return;
     }
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("instance-toggle.smv");
@@ -134,8 +136,9 @@ fn the_gate_drops_a_repair_true_at_the_start_only_with_init() {
     let init = initial(&phi.atoms(), &mut oracle).expect("an initial predicate");
     assert_eq!(init, parse("!p"));
     // `G p | !p` holds only because p starts false; `F p` holds because p
-    // later rises. Neither implies the other.
-    let population: Vec<Scored> = ["G p | !p", "F p"]
+    // later rises. Neither implies the other. `F !p` is ¬φ and `!p`
+    // implies it, so both share no behaviour with φ and drop.
+    let population: Vec<Scored> = ["G p | !p", "F p", "F !p", "!p"]
         .iter()
         .map(|text| {
             let formula = parse(text);
@@ -146,8 +149,17 @@ fn the_gate_drops_a_repair_true_at_the_start_only_with_init() {
             }
         })
         .collect();
+    let mut counter = Counter::new(&phi, Semantics::Infinite, LIMITS);
     let mut kept = |invariant: &Formula| -> Vec<String> {
-        let outcome = gate(&phi, &population, invariant, &mut oracle, LIMITS, LIMITS);
+        let outcome = gate(
+            &phi,
+            &population,
+            invariant,
+            &mut oracle,
+            &mut counter,
+            LIMITS,
+            LIMITS,
+        );
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
         let mut kept: Vec<String> = (outcome.repairs.iter())
             .map(|r| r.formula.to_string())

@@ -530,6 +530,7 @@ fn search_on<B: Backend>(
                 &population,
                 &invariant,
                 &mut oracle,
+                &mut counter,
                 GATE_LIMITS,
                 SEARCH_LIMITS,
             );
@@ -549,12 +550,9 @@ fn search_on<B: Backend>(
             }
             None => vec![None; outcome.repairs.len()],
         };
-        let formulas: Vec<Formula> = outcome.repairs.iter().map(|r| r.formula.clone()).collect();
-        let drifts = counter.drifts(&formulas);
         let number = |x: Option<f64>| x.map_or("null".to_string(), |x| format!("{x:.6e}"));
-        for (i, ((repair, flag), drift)) in
-            outcome.repairs.iter().zip(flags).zip(drifts).enumerate()
-        {
+        for (i, (repair, flag)) in outcome.repairs.iter().zip(flags).enumerate() {
+            let drift = repair.drift;
             if i > 0 {
                 repairs.push(',');
             }
