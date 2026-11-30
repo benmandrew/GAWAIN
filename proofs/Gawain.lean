@@ -6,3 +6,4 @@ import Gawain.Unary
 import Gawain.Rules
 import Gawain.Gating
 import Gawain.Count
+import Gawain.Front

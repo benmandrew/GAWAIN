@@ -2,7 +2,8 @@
 //! way it says (checked by Spot), the output gate keeps one maximal set of
 //! repairs and flags the weakenings among them, and the `weaken` binary
 //! finds repairs that a direct nuXmv check and Spot confirm, on a small
-//! model and on LMCS-2006 abp4 `p2false`. `search_bench --search random`,
+//! model and on LMCS-2006 abp4 `p2false`. A stronger repair hides a weaker
+//! one only when it drops no more of φ. `search_bench --search random`,
 //! the random-mutation baseline, finds such repairs too, reproducibly, on
 //! the same budget as the genetic search. The validity filter keeps a
 //! holder that φ does not imply. Maximality demotion demotes a strictly
@@ -162,7 +163,7 @@ fn oracle_on(name: &str, text: &str, atoms: &[&str]) -> Oracle<Nuxmv> {
 #[test]
 fn the_gate_keeps_maximal_repairs_and_flags_weakenings() {
     if !have(
-        &["nuXmv", "ltlfilt"],
+        &["nuXmv", "ltlfilt", "ltl2tgba"],
         "the_gate_keeps_maximal_repairs_and_flags_weakenings",
     ) {
         return;
@@ -188,11 +189,13 @@ fn the_gate_keeps_maximal_repairs_and_flags_weakenings() {
         scored("G (a -> X b | b)", false, &phi),
         scored("G (a -> F b)", true, &phi),
     ];
+    let mut counter = Counter::new(&phi, Semantics::Infinite, LIMITS);
     let outcome = gate(
         &phi,
         &population,
         &Formula::tt(),
         &mut oracle,
+        &mut counter,
         LIMITS,
         LIMITS,
     );
@@ -208,11 +211,9 @@ fn the_gate_keeps_maximal_repairs_and_flags_weakenings() {
 }
 
 #[test]
-fn a_repair_that_is_no_weakening_drops_the_weakening_it_implies() {
-    if !have(
-        &["nuXmv", "ltlfilt"],
-        "a_repair_that_is_no_weakening_drops_the_weakening_it_implies",
-    ) {
+fn a_strong_repair_hides_a_weaker_one_only_at_no_greater_share() {
+    let test = "a_strong_repair_hides_a_weaker_one_only_at_no_greater_share";
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
         return;
     }
     let mut oracle = oracle_on(
@@ -222,28 +223,48 @@ fn a_repair_that_is_no_weakening_drops_the_weakening_it_implies() {
     );
     let phi = parse("G (a -> X b)");
     let population = [
-        // A weakening, which G F b implies.
+        // A weakening, share 0, which G F b implies. G F b drops more of
+        // φ, so it no longer hides it.
         scored("G (a -> F b)", true, &phi),
-        // Not implied by φ: G F b implies F b, which implies F (a | b).
+        // F b implies F (a | b). Under φ, G !b forces G !a, so both drop
+        // the same runs of φ, and F b hides F (a | b). G F b drops more of
+        // φ than F b, so F b stays.
         scored("F (a | b)", true, &phi),
         scored("F b", true, &phi),
         scored("G F b", true, &phi),
         // Valid, so never a repair.
         scored("F b | G !b", true, &phi),
     ];
+    let mut counter = Counter::new(&phi, Semantics::Infinite, LIMITS);
     let outcome = gate(
         &phi,
         &population,
         &Formula::tt(),
         &mut oracle,
+        &mut counter,
         LIMITS,
         LIMITS,
     );
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    let kept: Vec<(Formula, bool)> = (outcome.repairs.iter())
-        .map(|r| (r.formula.clone(), r.weakening))
+    let mut kept: Vec<(String, bool)> = (outcome.repairs.iter())
+        .map(|r| (r.formula.to_string(), r.weakening))
         .collect();
-    assert_eq!(kept, [(parse("G F b"), false)]);
+    kept.sort();
+    let mut expected: Vec<(String, bool)> =
+        [("F b", false), ("G (a -> F b)", true), ("G F b", false)]
+            .iter()
+            .map(|&(s, weakening)| (parse(s).to_string(), weakening))
+            .collect();
+    expected.sort();
+    assert_eq!(kept, expected);
+    let share = |s: &str| {
+        let r = (outcome.repairs.iter())
+            .find(|r| r.formula == parse(s))
+            .expect("reported");
+        r.drift.expect("counted").share
+    };
+    assert_eq!(share("G (a -> F b)"), 0.0);
+    assert!(share("F b") < share("G F b"));
     // Four survivors: never more than every ordered pair.
     assert!(outcome.pruning_pairs <= 12, "{}", outcome.pruning_pairs);
 }
@@ -299,7 +320,7 @@ DEFINE
 #[test]
 fn the_gate_drops_validity_modulo_the_encoding_and_flags_vacuity() {
     if !have(
-        &["nuXmv", "ltlfilt"],
+        &["nuXmv", "ltlfilt", "ltl2tgba"],
         "the_gate_drops_validity_modulo_the_encoding_and_flags_vacuity",
     ) {
         return;
@@ -327,11 +348,13 @@ fn the_gate_drops_validity_modulo_the_encoding_and_flags_vacuity() {
         assert_eq!(oracle.check(&candidate.formula), Verdict::Holds);
     }
     // Without the invariant the first candidate is a repair.
+    let mut counter = Counter::new(&phi, Semantics::Infinite, LIMITS);
     let plain = gate(
         &phi,
         &population,
         &Formula::tt(),
         &mut oracle,
+        &mut counter,
         LIMITS,
         LIMITS,
     );
@@ -339,7 +362,15 @@ fn the_gate_drops_validity_modulo_the_encoding_and_flags_vacuity() {
         .repairs
         .iter()
         .any(|r| r.formula == population[0].formula));
-    let outcome = gate(&phi, &population, &invariant, &mut oracle, LIMITS, LIMITS);
+    let outcome = gate(
+        &phi,
+        &population,
+        &invariant,
+        &mut oracle,
+        &mut counter,
+        LIMITS,
+        LIMITS,
+    );
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     let flags: Vec<(Formula, Vec<Formula>)> = outcome
         .repairs
@@ -758,10 +789,18 @@ fn the_climb_reaches_strict_proved_strengthenings() {
     let phi = parse("G (s_get -> X (s_send & s_get))");
     let start = parse("G (s_get -> X F s_send)");
     let population = [scored("G (s_get -> X F s_send)", true, &phi)];
-    let plain = gate(&phi, &population, &invariant, &mut oracle, LIMITS, LIMITS);
+    let mut counter = Counter::new(&phi, Semantics::Infinite, LIMITS);
+    let plain = gate(
+        &phi,
+        &population,
+        &invariant,
+        &mut oracle,
+        &mut counter,
+        LIMITS,
+        LIMITS,
+    );
     let plain: Vec<Formula> = plain.repairs.iter().map(|r| r.formula.clone()).collect();
     assert_eq!(plain, std::slice::from_ref(&start));
-    let mut counter = Counter::new(&phi, Semantics::Infinite, LIMITS);
     for rules in [RuleSet::Peredur, RuleSet::Ordered] {
         let (outcome, counts) = gate_climbed(
             &phi,
@@ -849,6 +888,9 @@ fn the_climb_strengthens_a_repair_that_is_no_weakening_within_phi() {
     assert_eq!(implied(&[(&phi, &start)]), [false]);
     let (found, steps) = climb_from("alternate.smv", ALTERNATE, "F c");
     assert!(steps >= 1, "{found:?}");
+    // A top keeps the share of F c and is strictly stronger, so it
+    // replaces F c in the output.
+    assert!(found.iter().all(|(top, _)| *top != start), "{found:?}");
     let model = write_model("alternate-check.smv", ALTERNATE);
     let tops: Vec<Formula> = found.iter().map(|(f, _)| f.clone()).collect();
     confirm(&model, "a,b,c", &tops);

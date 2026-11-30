@@ -313,6 +313,7 @@ fn run<B: Backend>(
         &population,
         &invariant,
         &mut oracle,
+        &mut counter,
         GATE_LIMITS,
         SEARCH_LIMITS,
     );
