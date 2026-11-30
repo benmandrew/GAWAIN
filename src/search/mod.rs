@@ -202,8 +202,8 @@ impl Counting {
 
 /// Scores `candidates` against the input `phi`: the oracle's status,
 /// syntactic similarity and model-counting similarity. The counts run on
-/// the counting thread while the oracle checks the candidates one by one,
-/// so their `ltl2tgba` exec overlaps the model checker's.
+/// the counting thread while the oracle checks the candidates, so their
+/// `ltl2tgba` exec overlaps the model checker's.
 fn score<B: Backend>(
     candidates: Vec<Formula>,
     phi: &Formula,
@@ -211,9 +211,8 @@ fn score<B: Backend>(
     counting: &mut Counting,
 ) -> Vec<Scored> {
     counting.start(&candidates);
-    let statuses: Vec<f64> = candidates
-        .iter()
-        .map(|candidate| match oracle.check(candidate) {
+    let statuses: Vec<f64> = (oracle.check_all(&candidates).into_iter())
+        .map(|verdict| match verdict {
             Verdict::Holds => 1.0,
             // Unknown scores as a failure. The oracle memoises it, so a
             // formula that comes back costs nothing again.

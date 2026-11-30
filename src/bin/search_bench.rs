@@ -606,11 +606,13 @@ fn search_on<B: Backend>(
     ] {
         field(&mut out, name, &value.to_string());
     }
-    field(
-        &mut out,
-        "backend_time",
-        &format!("{:.3}", c.backend_time.as_secs_f64()),
-    );
+    for (name, time) in [
+        ("backend_time", c.backend_time),
+        ("spot_time", c.spot_time),
+        ("lasso_time", c.lasso_time),
+    ] {
+        field(&mut out, name, &format!("{:.3}", time.as_secs_f64()));
+    }
     report(&oracle.backend().inner, &mut out);
     field(
         &mut out,

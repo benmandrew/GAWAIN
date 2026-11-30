@@ -131,7 +131,20 @@ impl LassoCache {
 
     /// The first stored run that violates `formula`, if any.
     pub fn refutes(&self, formula: &Formula) -> Option<&Lasso> {
-        self.lassos.iter().find(|lasso| !lasso.satisfies(formula))
+        self.refutes_from(formula, 0)
+    }
+
+    /// [`LassoCache::refutes`] among the runs stored from index `start` on,
+    /// for a caller that knows the earlier runs satisfy `formula`.
+    pub fn refutes_from(&self, formula: &Formula, start: usize) -> Option<&Lasso> {
+        self.first_violation(formula, start)
+            .map(|i| &self.lassos[i])
+    }
+
+    /// The index of the first run from `start` on that violates `formula`.
+    pub fn first_violation(&self, formula: &Formula, start: usize) -> Option<usize> {
+        let rest = self.lassos.get(start..).unwrap_or_default();
+        (rest.iter().position(|lasso| !lasso.satisfies(formula))).map(|i| start + i)
     }
 
     /// Every stored run, oldest first. The list only grows.
@@ -304,5 +317,10 @@ mod tests {
         assert_eq!(cache.refutes(&f), Some(&bad));
         assert_eq!(cache.refutes(&"F a".parse().unwrap()), cache.lassos.get(2));
         assert!(cache.refutes(&"true".parse().unwrap()).is_none());
+        // A scan from a later index skips the earlier runs.
+        assert_eq!(cache.first_violation(&f, 0), Some(1));
+        assert_eq!(cache.first_violation(&f, 2), Some(2));
+        assert_eq!(cache.first_violation(&f, 3), None);
+        assert_eq!(cache.refutes_from(&f, 4), None);
     }
 }
