@@ -660,7 +660,7 @@ pub const MAXIMAL_BATCH: usize = 8;
 /// candidate that a member dominates drops, and otherwise it joins and
 /// evicts the members it dominates. With exact verdicts, and shares equal
 /// on equivalent candidates, dominance is a strict partial order, and the
-/// result equals the all-pairs one (`insert_exact` in
+/// result equals the all-pairs one (`front_exact` in
 /// `proofs/Gawain/Front.lean`).
 pub fn maximal_set(
     n: usize,
