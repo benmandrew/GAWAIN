@@ -13,6 +13,9 @@
 //! witness inside the word, `G`, `W` and `R` hold to its end, and `X` is weak
 //! next, true at the last position. Strong next is `!X!φ`.
 
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
 use crate::ltl::{BinaryOp, Formula, Node, UnaryOp};
 
 use super::Lasso;
@@ -24,7 +27,26 @@ impl Lasso {
     /// holds at a position iff its name is in that position's valuation.
     /// Takes time linear in the formula size times the run length.
     pub fn satisfies(&self, formula: &Formula) -> bool {
-        self.truth(formula)[0]
+        self.truth(formula, &|name| self.atom(name))[0]
+    }
+
+    /// The truth of atom `name` at every distinct position.
+    fn atom(&self, name: &str) -> Vec<bool> {
+        self.prefix
+            .iter()
+            .chain(&self.cycle)
+            .map(|valuation| valuation.contains(name))
+            .collect()
+    }
+
+    /// Every atom true at some position, with its truth at every distinct
+    /// position.
+    fn atoms(&self) -> HashMap<Arc<str>, Vec<bool>> {
+        let names: BTreeSet<&Arc<str>> = self.prefix.iter().chain(&self.cycle).flatten().collect();
+        names
+            .into_iter()
+            .map(|name| (name.clone(), self.atom(name)))
+            .collect()
     }
 
     fn len(&self) -> usize {
@@ -40,20 +62,16 @@ impl Lasso {
         }
     }
 
-    /// The truth of `formula` at every distinct position.
-    fn truth(&self, formula: &Formula) -> Vec<bool> {
+    /// The truth of `formula` at every distinct position, with `atom` giving
+    /// each atom's.
+    fn truth(&self, formula: &Formula, atom: &dyn Fn(&str) -> Vec<bool>) -> Vec<bool> {
         let n = self.len();
         match formula.node() {
             Node::True => vec![true; n],
             Node::False => vec![false; n],
-            Node::Atom(name) => self
-                .prefix
-                .iter()
-                .chain(&self.cycle)
-                .map(|valuation| valuation.contains(name))
-                .collect(),
+            Node::Atom(name) => atom(name),
             Node::Unary(op, child) => {
-                let x = self.truth(child);
+                let x = self.truth(child, atom);
                 match op {
                     UnaryOp::Not => x.iter().map(|b| !b).collect(),
                     // Weak next: true past the end of a finite word.
@@ -66,7 +84,7 @@ impl Lasso {
                 }
             }
             Node::Binary(op, lhs, rhs) => {
-                let (l, r) = (self.truth(lhs), self.truth(rhs));
+                let (l, r) = (self.truth(lhs, atom), self.truth(rhs, atom));
                 match op {
                     BinaryOp::And => zip(&l, &r, |a, b| a && b),
                     BinaryOp::Or => zip(&l, &r, |a, b| a || b),
@@ -116,6 +134,9 @@ fn zip(l: &[bool], r: &[bool], op: impl Fn(bool, bool) -> bool) -> Vec<bool> {
 #[derive(Debug, Default)]
 pub struct LassoCache {
     lassos: Vec<Lasso>,
+    /// The truth of each atom on each stored run, so that a check reads an
+    /// atom once rather than searching each position's valuation.
+    atoms: Vec<HashMap<Arc<str>, Vec<bool>>>,
 }
 
 impl LassoCache {
@@ -126,6 +147,7 @@ impl LassoCache {
 
     /// Stores a run of the model.
     pub fn insert(&mut self, lasso: Lasso) {
+        self.atoms.push(lasso.atoms());
         self.lassos.push(lasso);
     }
 
@@ -143,8 +165,16 @@ impl LassoCache {
 
     /// The index of the first run from `start` on that violates `formula`.
     pub fn first_violation(&self, formula: &Formula, start: usize) -> Option<usize> {
-        let rest = self.lassos.get(start..).unwrap_or_default();
-        (rest.iter().position(|lasso| !lasso.satisfies(formula))).map(|i| start + i)
+        (start..self.lassos.len()).find(|&i| {
+            let (lasso, atoms) = (&self.lassos[i], &self.atoms[i]);
+            let atom = |name: &str| {
+                atoms
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| vec![false; lasso.len()])
+            };
+            !lasso.truth(formula, &atom)[0]
+        })
     }
 
     /// Every stored run, oldest first. The list only grows.
@@ -300,6 +330,45 @@ mod tests {
         // G F a and F G a both mean "a at the last position".
         assert!(holds(&word(&["", "a"]), "G F a & F G a"));
         assert!(!holds(&word(&["a", ""]), "G F a | F G a"));
+    }
+
+    #[test]
+    fn the_cache_reads_atoms_as_each_lasso_does() {
+        // `c` holds nowhere, so the cache has no vector for it.
+        let runs = [
+            lasso(&["a"], &[""]),
+            lasso(&["", "b"], &["ab", "a"]),
+            lasso(&[], &["b"]),
+            lasso(&["ab"], &["", "a", "b"]),
+        ];
+        let mut cache = LassoCache::new();
+        for run in &runs {
+            cache.insert(run.clone());
+        }
+        for text in [
+            "a",
+            "!c",
+            "c | X b",
+            "G F a",
+            "a U b",
+            "b R !a",
+            "F (a & X b)",
+            "G (a -> F b)",
+            "a W c",
+            "X X !b",
+        ] {
+            let f: Formula = text.parse().unwrap();
+            let naive = runs.iter().position(|run| !run.satisfies(&f));
+            assert_eq!(cache.first_violation(&f, 0), naive, "{text}");
+            for start in 0..=runs.len() {
+                let naive = (start..runs.len()).find(|&i| !runs[i].satisfies(&f));
+                assert_eq!(
+                    cache.first_violation(&f, start),
+                    naive,
+                    "{text} from {start}"
+                );
+            }
+        }
     }
 
     #[test]
