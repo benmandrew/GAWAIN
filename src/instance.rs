@@ -1,9 +1,8 @@
 //! The degeneracy filter: whether a model M and a property φ make an
 //! instance worth weakening. M must violate φ, or there is nothing to
 //! weaken, and M must not satisfy ¬φ, or every weakening that holds is just
-//! some truth of M to which φ contributes nothing. See "Evaluation without a
-//! ground truth" in `PLAN.md` and "The degeneracy filter" in
-//! `docs/dev/search.md`.
+//! some truth of M to which φ contributes nothing. See "The degeneracy
+//! filter" in `docs/dev/search.md`.
 //!
 //! [`initial`] finds the initial-state predicate of M over φ's atoms, for
 //! the experimental initial-state triviality check ("Triviality at the

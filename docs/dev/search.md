@@ -4,7 +4,7 @@
 
 ## The degeneracy filter
 
-An instance (M, φ) is worth weakening only when M ⊭ φ and M ⊭ ¬φ. If M ⊨ φ, there is nothing to weaken. If M ⊨ ¬φ, φ fails on every run of M, so on M the weakening ¬φ ∨ χ is equivalent to χ, and every repair that holds is some truth of M to which φ contributes nothing (see "Evaluation without a ground truth" in `PLAN.md`). `instance::classify` asks the search's own oracle about φ and then ¬φ, and returns `Proper`, `Satisfied` or `Degenerate`. Both verdicts are memoised, and each refuting lasso goes into the lasso tier, so the search starts with them. ¬φ is not asked when M ⊨ φ.
+An instance (M, φ) is worth weakening only when M ⊭ φ and M ⊭ ¬φ. If M ⊨ φ, there is nothing to weaken. If M ⊨ ¬φ, φ fails on every run of M, so on M the weakening ¬φ ∨ χ is equivalent to χ, and every repair that holds is some truth of M to which φ contributes nothing. `instance::classify` asks the search's own oracle about φ and then ¬φ, and returns `Proper`, `Satisfied` or `Degenerate`. Both verdicts are memoised, and each refuting lasso goes into the lasso tier, so the search starts with them. ¬φ is not asked when M ⊨ φ.
 
 The `weaken` binary runs `classify` before the search. It prints one line to stderr and exits with status 1 for `Satisfied` and 3 for `Degenerate`, without searching; status 2 stays the usage error. A check with no verdict (a timeout or a tool error) does not drop the instance. The binary prints a warning naming the formula and the reason, and searches anyway, because an `Unknown` proves neither case and a filter that dropped it would make the benchmark set depend on machine load. Earlier versions exited with status 2 when φ's own verdict was unknown. A proper instance prints `instance: proper time=…`, the wall time of the two checks. The bench scripts `bench/rers_filter.py` and `bench/lmcs_check.py` run the same two checks in Python, with SPIN and nuXmv directly; a Rust benchmark loader should call `classify`.
 
@@ -74,7 +74,7 @@ The defaults stay at 0.1 and 0.25 for now, because the headline evaluation in `e
 
 - **Status.** 1 if the oracle answers `Holds`, 0 if it answers `Fails` or `Unknown`. The oracle memoises `Unknown` like any verdict, so a candidate that timed out costs the timeout once per run. A graded alternative was measured and not adopted; see "Graded status" below.
 - **Syntactic similarity** to φ (`Formula::syntactic_similarity`).
-- **Model-counting similarity** to φ (`count::Counter`, next section), the measure of strength that PLAN.md ranks repairs by. A candidate whose counts fail scores 0, the worst value.
+- **Model-counting similarity** to φ (`count::Counter`, next section), the measure of strength that ranks repairs ("Ranking without a ground truth" in `docs/dev/evaluation.md`). A candidate whose counts fail scores 0, the worst value.
 
 The NSGA-II functions take objective vectors of any width, so nothing else changed. No trait was introduced for the objectives, because each has one implementation. The `weaken` binary prints both similarities on each repair line, with the rejection strength after them, as `repair<TAB>syntactic<TAB>semantic<TAB>rejection<TAB>vacuity<TAB>formula`. The rejection strength is a reporting score only, counted once per repair after the gate.
 
