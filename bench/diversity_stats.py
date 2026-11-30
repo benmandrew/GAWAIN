@@ -14,9 +14,10 @@ column is `finite`), and prints |a xor b| / |a or b| over the satisfying
 sets of every pair of the instance's repairs.
 
 Containment (Kynkaenniemi et al.'s improved recall). Each repair of a set
-has a ball reaching to its K-th nearest neighbour in that set (K = 3; the
-repair itself is at distance 0 and does not count). The containment of B in
-A is the share of B's repairs inside the union of A's balls.
+has a ball reaching to its K-th nearest neighbour in that set (K = 3, as
+PEREDUR; the repair itself is at distance 0 and does not count). The
+containment of B in A is the share of B's repairs inside the union of A's
+balls.
 
 Pooling and the control, as PEREDUR's pooled_div2.py. The seeds both arms
 have run are split at random into halves S and S' (floor and ceiling when
@@ -40,7 +41,14 @@ that p Holm-adjusted over the three tests of the block, the rank-biserial
 r and the signs. Only the net share is in PEREDUR's table; the directions
 are its direction_ctrl.py reading.
 
-usage: diversity_stats.py DIR OUT --runs RUNS --baseline ARM [--k 3]
+Sensitivity to K. `--k` takes a comma-separated list, by default 3,1,2.
+The first K is the primary figure, with plain column names and the full
+report; each other K adds columns suffixed _k<K> and an `all` block under
+"K = <K>". Every K draws its splits and subsamples from a fresh stream
+seeded as the primary's, so each K's figures equal those of a run with
+that K alone, and the primary's those of the script before the list.
+
+usage: diversity_stats.py DIR OUT --runs RUNS --baseline ARM [--k 3,1,2]
        [--splits 5] [--subsamples 2] [--cap 200] [--filter REGEX] [--jobs J]
        [--bin target/release/diversity] [--seed 1]
        diversity_stats.py --self-check
@@ -96,9 +104,10 @@ def distances(binary, formulas, atoms, finite, seed):
     return json.loads(r.stdout)['distance']
 
 
-def diversity(pool_a, pool_b, imp, dist, seeds, rng, args):
-    """The pooled figures of one instance: pool_x maps each repair (an index
-    into dist) to the seeds that found it. None when no split enters."""
+def diversity(pool_a, pool_b, imp, dist, seeds, rng, args, k):
+    """The pooled figures of one instance at neighbour K = k: pool_x maps
+    each repair (an index into dist) to the seeds that found it. None when
+    no split enters."""
     acc, ms = defaultdict(list), []
     half = len(seeds) // 2
     for _ in range(args.splits):
@@ -109,10 +118,9 @@ def diversity(pool_a, pool_b, imp, dist, seeds, rng, args):
             for h, hs in (('S', s), ('Sc', sc)):
                 f[side + h] = G.maximal(sorted(x for x, ss in pool.items() if ss & hs), imp)
         m = min(min(len(v) for v in f.values()), args.cap)
-        if m <= args.k:
+        if m <= k:
             continue
         ms.append(m)
-        k = args.k
         for _ in range(args.subsamples):
             acc['B_in_A'] += [contain(dist, f['AS'], f['BSc'], rng, m, k),
                               contain(dist, f['ASc'], f['BS'], rng, m, k)]
@@ -151,14 +159,28 @@ def measure(job, args, atoms, finite):
     row.update(maximal=len(whole[0]), baseline_maximal=len(whole[1]))
     dist = distances(args.bin, formulas, atoms, finite, args.seed)
     pool_a, pool_b = ({index[f]: ss for f, ss in p.items()} for p in pools)
-    rng = random.Random(f'{name}|{arm}|{args.baseline}')
-    got = diversity(pool_a, pool_b, imp, dist, seeds, rng, args)
-    if got is not None:
-        row.update(got)
-        row.update(net=got['B_in_A'] - got['A_in_B'], b_vs_ctrl=got['B_in_A'] - got['ctrl_A'],
-                   a_vs_ctrl=got['A_in_B'] - got['ctrl_B'])
+    for i, k in enumerate(args.k):
+        rng = random.Random(f'{name}|{arm}|{args.baseline}')
+        got = diversity(pool_a, pool_b, imp, dist, seeds, rng, args, k)
+        if got is not None:
+            got.update(net=got['B_in_A'] - got['A_in_B'], b_vs_ctrl=got['B_in_A'] - got['ctrl_A'],
+                       a_vs_ctrl=got['A_in_B'] - got['ctrl_B'])
+            row.update({key + suffix(i, k): v for key, v in got.items()})
     row['secs'] = round(time.time() - t0, 2)
     return row
+
+
+PER_K = ['splits', 'm', 'B_in_A', 'A_in_B', 'ctrl_A', 'ctrl_B', 'net', 'b_vs_ctrl', 'a_vs_ctrl']
+
+
+def suffix(i, k):
+    """The column suffix of the i-th K: none for the primary."""
+    return '' if i == 0 else f'_k{k}'
+
+
+def unsuffixed(row, i, k):
+    """row with the columns of the i-th K under their plain names."""
+    return {key: row[key + suffix(i, k)] for key in PER_K if key + suffix(i, k) in row}
 
 
 def report(title, rows):
@@ -189,7 +211,8 @@ def main(argv):
     p.add_argument('out', type=Path)
     p.add_argument('--runs', default='runs')
     p.add_argument('--baseline', required=True)
-    p.add_argument('--k', type=int, default=3)
+    p.add_argument('--k', type=lambda v: [int(x) for x in v.split(',')], default=[3, 1, 2],
+                   help='neighbour ranks, the primary first')
     p.add_argument('--splits', type=int, default=5)
     p.add_argument('--subsamples', type=int, default=2)
     p.add_argument('--cap', type=int, default=200)
@@ -223,13 +246,13 @@ def main(argv):
     G.save_cache(args.out / 'implications.json')
     for r in rows:
         r['family'] = family[r['instance']]
-    fields = ['instance', 'family', 'arm', 'seeds', 'maximal', 'baseline_maximal', 'splits', 'm',
-              'B_in_A', 'A_in_B', 'ctrl_A', 'ctrl_B', 'net', 'b_vs_ctrl', 'a_vs_ctrl', 'secs']
+    fields = (['instance', 'family', 'arm', 'seeds', 'maximal', 'baseline_maximal', *PER_K,
+               'secs'] + [key + suffix(i, k) for i, k in enumerate(args.k) if i for key in PER_K])
     with open(args.out / 'diversity-instances.csv', 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
-    print(f'{len(rows)} instance comparisons, K = {args.k}, {args.splits} splits, '
+    print(f'{len(rows)} instance comparisons, K = {args.k[0]}, {args.splits} splits, '
           f'{args.subsamples} subsamples, cap {args.cap}; '
           f'{len(G.UNDECIDED)} implication pairs undecided, read as not implied')
     for arm in arms:
@@ -238,6 +261,9 @@ def main(argv):
         for fam in sorted({r['family'] for r in mine}):
             report(f'{arm} (A) against {args.baseline} (B): {fam}',
                    [r for r in mine if r['family'] == fam])
+        for i, k in enumerate(args.k[1:], 1):
+            report(f'K = {k}: {arm} (A) against {args.baseline} (B): all',
+                   [unsuffixed(r, i, k) for r in mine])
     if G.HL_MISMATCH[0]:
         print(f'\n{G.HL_MISMATCH[0]} Hodges-Lehmann intervals disagree with the exact p at 0.05')
 
