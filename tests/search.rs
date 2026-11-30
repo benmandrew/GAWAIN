@@ -435,12 +435,15 @@ fn flagged(stdout: &str) -> Vec<(Formula, String)> {
         .map(|rest| {
             let fields: Vec<&str> = rest.split('\t').collect();
             assert!(
-                matches!(fields.len(), 5 | 6),
-                "similarity, semantic, rejection, vacuity, formula, simplified?: {rest}"
+                matches!(fields.len(), 7 | 8),
+                "similarity, semantic, weakening, kept, share, vacuity, formula, simplified?: {rest}"
             );
-            let rejection: f64 = fields[2].parse().expect("a rejection strength");
-            assert!((0.0..=1.0).contains(&rejection), "{rest}");
-            (parse(fields[4]), fields[3].to_string())
+            assert!(matches!(fields[2], "yes" | "no"), "{rest}");
+            for score in &fields[3..5] {
+                let score: f64 = score.parse().expect("a kept or share score");
+                assert!((0.0..=1.0).contains(&score), "{rest}");
+            }
+            (parse(fields[6]), fields[5].to_string())
         })
         .collect()
 }

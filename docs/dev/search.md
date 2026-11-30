@@ -78,7 +78,7 @@ The defaults stay at 0.1 and 0.25 for now, because the headline evaluation in `e
 - **Syntactic similarity** to φ (`Formula::syntactic_similarity`).
 - **Model-counting similarity** to φ (`count::Counter`, next section), the measure of strength that ranks repairs ("Ranking without a ground truth" in `docs/dev/evaluation.md`). A candidate whose counts fail scores 0, the worst value.
 
-The NSGA-II functions take objective vectors of any width, so nothing else changed. No trait was introduced for the objectives, because each has one implementation. The `weaken` binary prints both similarities on each repair line, with the rejection strength after them, as `repair<TAB>syntactic<TAB>semantic<TAB>rejection<TAB>vacuity<TAB>formula`. The rejection strength is a reporting score only, counted once per repair after the gate.
+The NSGA-II functions take objective vectors of any width, so nothing else changed. No trait was introduced for the objectives, because each has one implementation. The `weaken` binary prints both similarities on each repair line, then the weakening flag and the repair's kept and share ("Drift"), as `repair<TAB>syntactic<TAB>semantic<TAB>weakening<TAB>kept<TAB>share<TAB>vacuity<TAB>formula`. It printed the rejection strength in place of the last three until repair mode made it unsound for a repair that φ does not imply; kept is its sound form.
 
 ### Graded status
 
@@ -380,7 +380,7 @@ Repairs often carry unsimplified subterms. On a CEGIW case the gate reported `G 
 
 So after the last step the gate rewrites every kept repair in one more `ltlfilt -r` exec, under the same limits as the weakening batch (`spot::simplifications`). A result that parses is printed in GAWAIN's syntax, but only when it has fewer nodes than the repair, since Spot also spells `a -> b` as the larger `!a | b`. A result that does not parse is kept as Spot wrote it. It is only for the reader. The repair's formula, its scores and every step of the gate stay as they were. If the exec fails, each repair is its own simplified form, and the failure joins the gate's errors. Under LTLf every repair is its own simplified form, because Spot's rewrite keeps equivalence over infinite words only: it turns `X false` into `false`, but the weak `X false` of LTLf holds at the last position.
 
-`search_bench` writes the form as the `simplified` field of each repair. `weaken` prints it as a seventh column of the repair line, only when it differs from the formula.
+`search_bench` writes the form as the `simplified` field of each repair. `weaken` prints it as a ninth column of the repair line, only when it differs from the formula.
 
 ## Triviality: validity modulo the encoding
 

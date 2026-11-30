@@ -20,13 +20,17 @@
 //! prints as `initial: …`, and the invariant becomes I ∧ Init ("Triviality
 //! at the initial state" in `docs/dev/search.md`). If Init is not found, a
 //! warning goes to stderr and the search keeps I alone. Each repair prints on one line as
-//! `repair<TAB>similarity<TAB>semantic<TAB>rejection<TAB>vacuity<TAB>formula`,
+//! `repair<TAB>similarity<TAB>semantic<TAB>weakening<TAB>kept<TAB>share<TAB>vacuity<TAB>formula`,
 //! where similarity is syntactic, semantic is the model-counting similarity
-//! (over finite words under LTLf), rejection is the rejection strength
-//! (`Counter::rejections`: ⊤ scores 0 and φ 1), and vacuity names the subformulae in
-//! which the repair is vacuous on M, separated by `; `, `?` for an unknown
-//! verdict, or `-`. When Spot's simplifier shortens the repair, its
-//! simplified form follows as a seventh column. With `--traces`, a line
+//! (over finite words under LTLf), weakening is `yes` when Spot proves
+//! φ ⇒ φ' and `no` otherwise, kept and share are the repair's drift
+//! (`Counter::drifts`: kept is the share of φ's rejections it keeps, share
+//! the fraction of φ's lassos it drops, `-` for a failed count), and
+//! vacuity names the subformulae in which the repair is vacuous on M,
+//! separated by `; `, `?` for an unknown verdict, or `-`. The rejection
+//! strength is not printed, since it is unsound for a repair that φ does
+//! not imply. When Spot's simplifier shortens the repair, its simplified
+//! form follows as a ninth column. With `--traces`, a line
 //! `negatives<TAB>rejected/total<TAB>formula` follows each repair. Then come
 //! the oracle counters (search and gate together), the cost of the model
 //! counts and the cost of the vacuity flags.
@@ -321,9 +325,7 @@ fn run<B: Backend>(
     for error in &outcome.errors {
         eprintln!("weaken: output gate: {error}");
     }
-    let formulas: Vec<Formula> = outcome.repairs.iter().map(|r| r.formula.clone()).collect();
-    let rejections = counter.rejections(&formulas);
-    for (repair, rejection) in outcome.repairs.iter().zip(rejections) {
+    for repair in &outcome.repairs {
         let mut flags: Vec<String> = repair
             .vacuity
             .subformulae
@@ -344,8 +346,13 @@ fn run<B: Backend>(
         } else {
             format!("\t{}", repair.simplified)
         };
+        let weakening = if repair.weakening { "yes" } else { "no" };
+        let (kept, share) = match repair.drift {
+            Some(d) => (format!("{:.4}", d.kept), format!("{:.4e}", d.share)),
+            None => ("-".into(), "-".into()),
+        };
         println!(
-            "repair\t{:.4}\t{:.4}\t{rejection:.4}\t{flags}\t{formula}{simplified}",
+            "repair\t{:.4}\t{:.4}\t{weakening}\t{kept}\t{share}\t{flags}\t{formula}{simplified}",
             repair.similarity, repair.semantic
         );
         if let Some(traces) = traces {
