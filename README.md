@@ -40,17 +40,8 @@ Tests that need an external tool skip with a printed reason when the tool is not
 
 | Link | Description |
 |---|---|
-| [Report](docs/report.md) | write-up of the problem, the benchmark and the results |
-| [Plan](PLAN.md) | goal, benchmark sources, decisions and task list |
-| [Search](docs/dev/search.md) | the search loop, objectives, operators and output gate |
-| [Oracle](docs/dev/oracle.md) | the tiered oracle and its counters |
-| [Oracle performance](docs/dev/oracle-performance.md) | cost of one query on each back end, and the tier design |
-| [Oracle measurements](docs/dev/oracle-measurements.md) | per-query times and hit rates on RERS and LMCS-2006 |
-| [Localisation abstraction](docs/dev/abstraction.md) | the localisation abstraction and the policies measured for it on RERS |
-| [LTL formulas](docs/dev/ltl.md) | the formula type and its canonical form |
-| [Trace sets](docs/dev/trace-sets.md) | the trace-set back end and its instances |
-| [RERS models](docs/dev/rers-kripke.md) | RERS Promela models as explicit Kripke structures |
-| [Order-guided search](docs/dev/order-search.md) | operators that follow the implication order, and MTL |
-| [Evaluation](docs/dev/evaluation.md) | research questions, instance sets and commands |
-| [Benchmark notes](bench/notes/) | benchmark sources, baselines and case studies |
+| [Report](docs/report.md) | the problem, the approach and the results |
+| [Search](docs/dev/search.md) | the loop, objectives, operators and output gate; [LTL formulas](docs/dev/ltl.md) and [order-guided operators](docs/dev/order-search.md) |
+| [Oracle](docs/dev/oracle.md) | the tiered oracle; [back-end costs](docs/dev/oracle-performance.md), [measurements](docs/dev/oracle-measurements.md), [localisation abstraction](docs/dev/abstraction.md), [RERS front end](docs/dev/rers-kripke.md) and [trace sets](docs/dev/trace-sets.md) |
+| [Evaluation](docs/dev/evaluation.md) | research questions, commands and results; [benchmark notes](bench/notes/) |
 | [Proofs](proofs/README.md) | Lean 4 proofs of the operator orders and rewrite soundness |
