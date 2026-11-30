@@ -1,5 +1,5 @@
-//! `weaken`: searches for weakenings of an LTL property that a nuXmv model,
-//! or a set of traces, satisfies.
+//! `weaken`: searches for repairs of an LTL property, formulas close to it
+//! that a nuXmv model, or a set of traces, satisfies.
 //!
 //! ```text
 //! weaken --model m.smv --atoms a,b,... --ltl 'φ' --seed N --generations G --population P
@@ -19,11 +19,7 @@
 //! finds Init, the letters over φ's atoms that start a run of M, which
 //! prints as `initial: …`, and the invariant becomes I ∧ Init ("Triviality
 //! at the initial state" in `docs/dev/search.md`). If Init is not found, a
-//! warning goes to stderr and the search keeps I alone. A candidate that
-//! holds but that φ is not proved to imply scores status 0, since the gate
-//! could never report it ("Keeping the search on weakenings" in
-//! `docs/dev/search.md`). Each
-//! repair prints on one line as
+//! warning goes to stderr and the search keeps I alone. Each repair prints on one line as
 //! `repair<TAB>similarity<TAB>semantic<TAB>rejection<TAB>vacuity<TAB>formula`,
 //! where similarity is syntactic, semantic is the model-counting similarity
 //! (over finite words under LTLf), rejection is the rejection strength
@@ -35,10 +31,10 @@
 //! the oracle counters (search and gate together), the cost of the model
 //! counts and the cost of the vacuity flags.
 //! Before searching, `instance::classify` checks φ and ¬φ on M.
-//! Exits 0 after a search, 1 when M already satisfies φ, 2 on a usage
-//! error, and 3 when the instance is degenerate (M satisfies ¬φ). If
-//! either check has no verdict, a warning goes to stderr and the search
-//! runs.
+//! Exits 0 after a search, 1 when M already satisfies φ and 2 on a usage
+//! error. A degenerate instance (M satisfies ¬φ) is searched, since a
+//! repair need not weaken φ. If either check has no verdict, a warning
+//! goes to stderr and the search runs.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -51,7 +47,7 @@ use gawain::oracle::nuxmv::{exclusive_groups, Nuxmv};
 use gawain::oracle::process::Limits;
 use gawain::oracle::traces::TraceSet;
 use gawain::oracle::{Backend, Oracle, Words};
-use gawain::search::{gate, invariant, search, Params, Report, Rng};
+use gawain::search::{gate, invariant, search, Params, Rng};
 
 const USAGE: &str = "usage: weaken (--model m.smv --atoms a,b,... | --traces t.trace) --ltl 'φ' --seed N --generations G --population P [--exclusive a,b,...]...";
 
@@ -279,18 +275,19 @@ fn run<B: Backend>(
             eprintln!("weaken: the model already satisfies {phi}");
             return ExitCode::from(1);
         }
-        Instance::Degenerate => {
-            eprintln!("weaken: degenerate: {phi} fails on every run of the model");
-            return ExitCode::from(3);
-        }
-        Instance::Proper { unknown } => {
+        Instance::Degenerate => {}
+        Instance::Proper { ref unknown } => {
             for reason in unknown {
                 eprintln!("weaken: warning: no verdict for {reason}; searching anyway");
             }
         }
     }
+    let class = match instance {
+        Instance::Degenerate => "degenerate",
+        _ => "proper",
+    };
     println!("input: {phi}");
-    println!("instance: proper time={check_wall:.2}s");
+    println!("instance: {class} time={check_wall:.2}s");
     match initial(&phi.atoms(), &mut oracle) {
         Ok(init) => {
             println!("initial: {}", init.simplify());
@@ -318,7 +315,6 @@ fn run<B: Backend>(
         &mut oracle,
         GATE_LIMITS,
         SEARCH_LIMITS,
-        Report::Weakenings,
     );
     let gate_wall = gate_start.elapsed().as_secs_f64();
     for error in &outcome.errors {

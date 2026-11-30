@@ -34,7 +34,15 @@ over the negations, `crossover-0`, `crossover-0.5`, `crossover-0.9`, `monotone-0
 operator-rate sweep, `weakening` for the
 weakening filter, which is search_bench's default, and `mutation-weakening`,
 `tuned`, `mutation-tuned`, `monotone-1` and `weaken-walk` for the headline
-rerun with the filter on, and `repair` for repair mode; see ARMS. The `random` and
+rerun with the filter on, and `tuned-ordered`, `tuned-gated`,
+`tuned-demotion`, `tuned-climb` and `tuned-order` (all four) for the order
+arms of docs/dev/order-search.md, and `mutation-climb`, the random-mutation
+baseline with the climb, to pair with `tuned-climb`, and `tuned-explicit`,
+`tuned` without the localisation abstraction that the explicit back end
+puts in front by default (same verdicts, so it measures wall time only;
+"Localisation abstraction" in docs/dev/oracle.md), and `tuned-log`, `tuned` writing each back-end
+query to <run>.queries for examples/abstraction_replay.rs, and `repair` for
+repair mode; see ARMS. The `random` and
 `states` arms of the ablation ran from commit `ddd9648` (tag `archive/graded-arms`),
 whose code was removed; see "Graded status" in `docs/dev/search.md`.
 
@@ -55,69 +63,101 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SPOT = '2.15.1'
 # The search_bench flags of each arm. The arms measured before the
-# initial-state filter became the default keep `--initial ignore`, and
-# those measured before the weakening filter keep `--weakening
-# ignore`, so they reproduce their recorded results.
+# initial-state filter became the default keep `--initial ignore`, so they
+# reproduce that part of their recorded configuration.
+#
+# Repair mode is now search_bench's only mode: the `--weakening` filter,
+# `--output` and `--degenerate` are gone, every instance but a satisfied
+# one is searched, and every arm below reports repairs. So the names stay
+# but several arms now run the same flags: `forced`, `forced-initflag`,
+# `forced-initfilter`, `forced-default`, `forced-mutation`, `forced-tuned`
+# and `forced-mutation-tuned` match the arm without `forced-` (`binary` for
+# `forced`); `default`, `weakening` and `repair` match; and `mutation` and
+# `mutation-weakening` match. Every result recorded under these names was
+# measured in weakening mode.
+TUNED = ['--status', 'binary', '--monotone-share', '0.75']
 ARMS = {
-    'binary': ['--status', 'binary', '--initial', 'ignore', '--weakening', 'ignore'],
-    'graded': ['--status', 'graded', '--initial', 'ignore', '--weakening', 'ignore'],
+    'binary': ['--status', 'binary', '--initial', 'ignore'],
+    'graded': ['--status', 'graded', '--initial', 'ignore'],
     # The binary arm searching degenerate instances too, for the CEGIW
     # case studies (bench/baselines_cegiw.py).
-    'forced': ['--status', 'binary', '--degenerate', 'search', '--initial', 'ignore', '--weakening', 'ignore'],
-    'feasible': ['--status', 'graded-feasible', '--initial', 'ignore', '--weakening', 'ignore'],
-    'reserve4': ['--status', 'graded-reserve-4', '--initial', 'ignore', '--weakening', 'ignore'],
-    'reserve2': ['--status', 'graded-reserve-2', '--initial', 'ignore', '--weakening', 'ignore'],
+    'forced': ['--status', 'binary', '--initial', 'ignore'],
+    'feasible': ['--status', 'graded-feasible', '--initial', 'ignore'],
+    'reserve4': ['--status', 'graded-reserve-4', '--initial', 'ignore'],
+    'reserve2': ['--status', 'graded-reserve-2', '--initial', 'ignore'],
     # Binary with the initial-state predicate: `initflag` only marks the
     # repairs that I ∧ Init implies, `initfilter` drops them in the loop
     # and the gate. The `forced-` arms search degenerate instances too.
-    'initflag': ['--status', 'binary', '--initial', 'flag', '--weakening', 'ignore'],
-    'initfilter': ['--status', 'binary', '--initial', 'filter', '--weakening', 'ignore'],
-    'forced-initflag': ['--status', 'binary', '--degenerate', 'search', '--initial', 'flag', '--weakening', 'ignore'],
-    'forced-initfilter': ['--status', 'binary', '--degenerate', 'search', '--initial', 'filter', '--weakening', 'ignore'],
+    'initflag': ['--status', 'binary', '--initial', 'flag'],
+    'initfilter': ['--status', 'binary', '--initial', 'filter'],
+    'forced-initflag': ['--status', 'binary', '--initial', 'flag'],
+    'forced-initfilter': ['--status', 'binary', '--initial', 'filter'],
     # The evaluation's configuration: binary status with the initial-state
     # filter (docs/dev/evaluation.md), measured before the weakening filter.
-    'default': ['--status', 'binary', '--weakening', 'ignore'],
+    'default': ['--status', 'binary'],
     # search_bench's defaults: `default` with the weakening filter, so a
     # candidate that holds but that φ is not proved to imply scores status
     # 0 ("Keeping the search on weakenings" in docs/dev/search.md).
-    'weakening': ['--status', 'binary', '--weakening', 'demote'],
-    'forced-default': ['--status', 'binary', '--degenerate', 'search', '--weakening', 'ignore'],
+    'weakening': ['--status', 'binary'],
+    'forced-default': ['--status', 'binary'],
     # The random-mutation baseline: binary status and the default
     # initial-state filter, with no selection during the run
     # ("Random-mutation baseline" in docs/dev/search.md). `forced-mutation`
     # searches degenerate instances too, for the CEGIW case studies.
-    'mutation': ['--status', 'binary', '--search', 'random', '--weakening', 'ignore'],
-    'forced-mutation': ['--status', 'binary', '--degenerate', 'search', '--search', 'random', '--weakening', 'ignore'],
+    'mutation': ['--status', 'binary', '--search', 'random'],
+    'forced-mutation': ['--status', 'binary', '--search', 'random'],
     # The default with the model-counting similarity counted over the
     # negations ("Rejected side" in docs/dev/search.md).
-    'rejected': ['--status', 'binary', '--semantic', 'rejected', '--weakening', 'ignore'],
+    'rejected': ['--status', 'binary', '--semantic', 'rejected'],
     # The default with one operator rate moved off PEREDUR's default
     # (crossover 0.1, monotone share 0.25), for the rate sweep.
-    'crossover-0': ['--status', 'binary', '--crossover-rate', '0', '--weakening', 'ignore'],
-    'crossover-0.5': ['--status', 'binary', '--crossover-rate', '0.5', '--weakening', 'ignore'],
-    'monotone-0': ['--status', 'binary', '--monotone-share', '0', '--weakening', 'ignore'],
-    'monotone-0.5': ['--status', 'binary', '--monotone-share', '0.5', '--weakening', 'ignore'],
-    'crossover-0.9': ['--status', 'binary', '--crossover-rate', '0.9', '--weakening', 'ignore'],
-    'monotone-0.75': ['--status', 'binary', '--monotone-share', '0.75', '--weakening', 'ignore'],
-    'rates-0.5': ['--status', 'binary', '--crossover-rate', '0.5', '--monotone-share', '0.5',
-                  '--weakening', 'ignore'],
+    'crossover-0': ['--status', 'binary', '--crossover-rate', '0'],
+    'crossover-0.5': ['--status', 'binary', '--crossover-rate', '0.5'],
+    'monotone-0': ['--status', 'binary', '--monotone-share', '0'],
+    'monotone-0.5': ['--status', 'binary', '--monotone-share', '0.5'],
+    'crossover-0.9': ['--status', 'binary', '--crossover-rate', '0.9'],
+    'monotone-0.75': ['--status', 'binary', '--monotone-share', '0.75'],
+    'rates-0.5': ['--status', 'binary', '--crossover-rate', '0.5', '--monotone-share', '0.5'],
     # The headline rerun with the weakening filter on: random mutation at
     # PEREDUR's rates, both searches at the sweep's best monotone share,
     # the GA with every mutation monotone, and `weaken-walk`, a random
     # search with no crossover whose every mutation weakens, so every
     # candidate is a weakening of φ.
-    'mutation-weakening': ['--status', 'binary', '--search', 'random', '--weakening', 'demote'],
-    'tuned': ['--status', 'binary', '--monotone-share', '0.75', '--weakening', 'demote'],
-    'mutation-tuned': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75',
-                       '--weakening', 'demote'],
-    'monotone-1': ['--status', 'binary', '--monotone-share', '1', '--weakening', 'demote'],
+    'mutation-weakening': ['--status', 'binary', '--search', 'random'],
+    'tuned': TUNED,
+    'mutation-tuned': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75'],
+    # The two headline arms searching degenerate instances too, for the
+    # CEGIW case studies and the precedes set.
+    'forced-tuned': ['--status', 'binary', '--monotone-share', '0.75'],
+    'forced-mutation-tuned': ['--status', 'binary', '--search', 'random',
+                              '--monotone-share', '0.75'],
+    'monotone-1': ['--status', 'binary', '--monotone-share', '1'],
     'weaken-walk': ['--status', 'binary', '--search', 'random', '--crossover-rate', '0',
-                    '--monotone-share', '1', '--monotone-direction', 'weaken',
-                    '--weakening', 'demote'],
-    # Repair mode: the gate reports any maximal holder that is not valid,
-    # weakening or not, and the search keeps such holders at status 1
-    # ("Repair mode" in docs/dev/search.md).
-    'repair': ['--status', 'binary', '--weakening', 'ignore', '--output', 'any'],
+                    '--monotone-share', '1', '--monotone-direction', 'weaken'],
+    # Repair mode, before it became the only mode: the gate reports any
+    # maximal holder that is not valid, weakening or not ("Repair mode" in
+    # docs/dev/search.md).
+    'repair': ['--status', 'binary'],
+    # `tuned` with one order feature on, and with all four
+    # ("PEREDUR's order features" in docs/dev/order-search.md).
+    'tuned-ordered': TUNED + ['--rules', 'ordered'],
+    'tuned-gated': TUNED + ['--monotone-direction', 'gated'],
+    'tuned-demotion': TUNED + ['--demotion', 'on'],
+    'tuned-climb': TUNED + ['--climb', 'on'],
+    'tuned-order': TUNED + ['--rules', 'ordered', '--monotone-direction', 'gated',
+                            '--demotion', 'on', '--climb', 'on'],
+    # The climb runs in the gate, which the baseline shares, so the GA's lead
+    # over random mutation is measured with it on both sides too.
+    'mutation-climb': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75',
+                       '--climb', 'on'],
+    # `tuned` without the localisation abstraction, for the explicit RERS
+    # instances only: it gives the same verdicts, so only times change.
+    # Runs of `tuned` on RERS before the abstraction became the default
+    # match this arm.
+    'tuned-explicit': TUNED + ['--abstraction', 'off'],
+    # `tuned` writing every back-end query to <run>.queries, for
+    # examples/abstraction_replay.rs.
+    'tuned-log': TUNED + ['--log-queries', '{log}'],
 }
 
 
@@ -147,7 +187,8 @@ def run(job, d, out, budget, binary, prefix, limit):
         return 'skip'
     args = [binary, '--backend', row['backend'], '--model', str(d / row['model']),
             '--seed', str(seed), '--generations', budget[0], '--population', budget[1],
-            '--timeout', '120', '--memory-mb', '4096'] + ARMS[arm]
+            '--timeout', '120', '--memory-mb', '4096']
+    args += [a.replace('{log}', str(out / f'{base}.queries')) for a in ARMS[arm]]
     for flag, key in (('--atoms', 'atoms'), ('--ltl', 'phi'), ('--property', 'property')):
         if row[key]:
             args += [flag, row[key]]

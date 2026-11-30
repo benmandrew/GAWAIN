@@ -2,9 +2,9 @@
 
 The BEnchmarks for Explicit Model checkers (BEEM) suite ships 57 parametrised models in the DiVinE modelling language (DVE), with 300 instances and 76 linear temporal logic (LTL) properties. Some instances set a parameter `ERROR=1` or `ERROR=2`, which plants a bug. This note records the verdicts of every LTL property on those *erroneous* instances and on their `ERROR=0` *correct* twins, as the input for weakening benchmarks. The verdicts are in `bench/results/beem-verdicts.csv`, and the scripts are in `bench/beem/`.
 
-## Corrections to PLAN.md
+## Corrections to the survey
 
-BEEM does publish verdicts. Every model's `generated_files/results.xml` holds an `<ltl-prob prop-id answer="yes|no|unknown">` per instance and property, where *yes* means the property holds, together with the state count in `<states>`. The plan says there are none.
+BEEM does publish verdicts. Every model's `generated_files/results.xml` holds an `<ltl-prob prop-id answer="yes|no|unknown">` per instance and property, where *yes* means the property holds, together with the state count in `<states>`. An early draft of the survey (`sources.md`) said there were none.
 
 There are 53 erroneous instances, not 54. Only 38 of them, from 13 models, carry LTL properties, and they give 96 (instance, property) pairs. The 13 models are anderson, bakery, brp, lamport, lamport_nonatomic, leader_election, leader_filters, mcs, peterson, rether, synapse, szymanski and train-gate.
 

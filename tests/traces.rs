@@ -194,14 +194,15 @@ fn weaken_repairs_a_trace_set() {
         .collect();
     assert!(!repairs.is_empty(), "no repair");
     let set = gawain::oracle::traces::TraceSet::parse(text).unwrap();
-    let phi = parse("G (a -> X[!] b)");
+    let tt = Formula::tt();
     for repair in &repairs {
         assert!(
             set.positives().iter().all(|t| t.satisfies(repair)),
             "{repair} fails on a positive"
         );
-        let proved = implications(&[(&phi, repair)], Semantics::Finite, LIMITS).unwrap();
-        assert_eq!(proved, [true], "φ does not imply {repair}");
+        // A repair need not weaken φ, but it is never valid.
+        let proved = implications(&[(&tt, repair)], Semantics::Finite, LIMITS).unwrap();
+        assert_eq!(proved, [false], "{repair} is valid");
     }
 }
 

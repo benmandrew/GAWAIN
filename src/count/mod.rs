@@ -51,7 +51,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::ltl::{BinaryOp, Formula, UnaryOp};
+use crate::ltl::{BinaryOp, CanonicalMemo, Formula, UnaryOp};
 use crate::oracle::hoa::{self, Guard, Marks, Raw};
 use crate::oracle::process::{self, Limits};
 use crate::oracle::Semantics;
@@ -150,6 +150,10 @@ pub struct Counter {
     phi_atoms: BTreeSet<Arc<str>>,
     side: Side,
     limits: Limits,
+    /// The canonical forms behind the keys of `logs` and `similarities`,
+    /// which live for the run, so that keys of related candidates share
+    /// subtrees rather than each being a full copy.
+    canonical: CanonicalMemo,
     /// log2 counts by canonical formula and universe size; `None` when the
     /// formula could not be counted.
     logs: HashMap<(Formula, usize), Option<f64>>,
@@ -166,12 +170,14 @@ impl Counter {
     /// [`Semantics::Finite`]. `limits` apply to each translation and Ganak
     /// exec.
     pub fn new(phi: &Formula, semantics: Semantics, limits: Limits) -> Self {
+        let mut canonical = CanonicalMemo::default();
         Counter {
-            phi: phi.canonical(),
+            phi: phi.canonical_shared(&mut canonical),
             semantics,
             phi_atoms: phi.atoms(),
             side: Side::Accepted,
             limits,
+            canonical,
             logs: HashMap::new(),
             similarities: HashMap::new(),
             ganak: HashMap::new(),
@@ -195,7 +201,7 @@ impl Counter {
     pub fn log_counts(&mut self, formulas: &[Formula]) -> Vec<Option<f64>> {
         let entries: Vec<(Formula, usize)> = formulas
             .iter()
-            .map(|f| (f.canonical(), self.universe(f)))
+            .map(|f| (f.canonical_shared(&mut self.canonical), self.universe(f)))
             .collect();
         let mut needed = Vec::new();
         for entry in &entries {
@@ -218,7 +224,10 @@ impl Counter {
     /// to the fixed φ.
     pub fn similarities(&mut self, candidates: &[Formula]) -> Vec<f64> {
         let start = Instant::now();
-        let keys: Vec<Formula> = candidates.iter().map(Formula::canonical).collect();
+        let keys: Vec<Formula> = candidates
+            .iter()
+            .map(|c| c.canonical_shared(&mut self.canonical))
+            .collect();
         // Each formula to count once, with its universe.
         let mut needed: Vec<(Formula, usize)> = Vec::new();
         for key in &keys {
@@ -268,12 +277,12 @@ impl Counter {
     /// the cache of [`Counter::similarities`].
     pub fn rejections(&mut self, candidates: &[Formula]) -> Vec<f64> {
         let start = Instant::now();
-        let not = |f: &Formula| Formula::unary(UnaryOp::Not, f.clone()).canonical();
+        let not_phi = self.not(&self.phi.clone());
         let entries: Vec<[(Formula, usize); 2]> = candidates
             .iter()
             .map(|candidate| {
                 let universe = self.universe(candidate);
-                [(not(&self.phi), universe), (not(candidate), universe)]
+                [(not_phi.clone(), universe), (self.not(candidate), universe)]
             })
             .collect();
         let mut needed = Vec::new();
@@ -350,15 +359,19 @@ impl Counter {
 
     /// The formulas whose counts give `candidate`'s similarity: φ, φ' and
     /// their conjunction, or under [`Side::Rejected`] their negations.
-    fn terms(&self, candidate: &Formula) -> [Formula; 3] {
+    fn terms(&mut self, candidate: &Formula) -> [Formula; 3] {
         let [phi, candidate] = match self.side {
             Side::Accepted => [self.phi.clone(), candidate.clone()],
-            Side::Rejected => {
-                [&self.phi, candidate].map(|f| Formula::unary(UnaryOp::Not, f.clone()).canonical())
-            }
+            Side::Rejected => [self.not(&self.phi.clone()), self.not(candidate)],
         };
-        let shared = Formula::binary(BinaryOp::And, phi.clone(), candidate.clone()).canonical();
+        let shared = Formula::binary(BinaryOp::And, phi.clone(), candidate.clone())
+            .canonical_shared(&mut self.canonical);
         [phi, candidate, shared]
+    }
+
+    /// The canonical form of `!formula`.
+    fn not(&mut self, formula: &Formula) -> Formula {
+        Formula::unary(UnaryOp::Not, formula.clone()).canonical_shared(&mut self.canonical)
     }
 
     /// Fills `logs` for every entry of `needed`: one translation exec for
@@ -444,19 +457,26 @@ impl Counter {
     /// rescaled to a maximum of 1 after each step, the scale kept as a
     /// logarithm, so no product overflows.
     fn log_count(&mut self, automaton: &Raw, universe: usize) -> Result<f64, String> {
-        self.log_count_within(automaton, universe, Budget::FULL)
+        self.log_count_within(automaton, universe, Budget::FULL, true)
     }
 
-    /// [`Counter::log_count`] within `budget`.
+    /// [`Counter::log_count`] within `budget`, with the monoid's rows cut
+    /// to their accepting components when `cut` holds (see [`Monoid`]).
+    /// The tests count without the cut too, to check that it changes no
+    /// count.
     fn log_count_within(
         &mut self,
         automaton: &Raw,
         universe: usize,
         budget: Budget,
+        cut: bool,
     ) -> Result<f64, String> {
         let n = automaton.edges.len();
         let graph = edge_graph(automaton);
-        let live = accepting_reach(&graph, automaton.all_marks);
+        let (live, mut components) = accepting_reach(&graph, automaton.all_marks);
+        if !cut {
+            components.fill(0);
+        }
         let start = automaton.start as usize;
         if !live[start] {
             return Ok(f64::NEG_INFINITY);
@@ -491,7 +511,7 @@ impl Counter {
             prefixes.push((std::mem::replace(&mut weights, next), scale));
             scale += top;
         }
-        let mut monoid = Monoid::new(n, automaton.all_marks, &letters, budget);
+        let mut monoid = Monoid::new(n, automaton.all_marks, &letters, &components, budget);
         monoid.work = work;
         // The loops of each length by relation id. The monoid is finite,
         // so the ids stop growing and each step is a sparse product over
@@ -878,6 +898,17 @@ fn has(set: &[u64], i: usize) -> bool {
 /// relation is then one table lookup per block. Each relation's set of
 /// accepting states, a bitset, is interned too.
 ///
+/// Planes 1 + i of row p keep only the states in p's accepting component,
+/// and a row with none keeps no state there. A cycle in the graph of a
+/// relation is a cycle of runs on the automaton, so it stays in one
+/// component, and only edges inside an accepting one can collect every
+/// set. The cut is a homomorphism: a run from p that sees set i and ends
+/// in p's component passed only through that component, so the cut row of
+/// v·a follows from the cut row of v. Relations that differ only outside
+/// the components then merge. On one RERS 2018 property the monoid fell
+/// from 2.2 million relations to 110,000. Each row carries its component
+/// as a last word, so rows of different components are interned apart.
+///
 /// `bytes` estimates the memory the monoid held when a relation was its
 /// list of row ids, so that a count can stop before a monoid that grows
 /// without bound exhausts the process. Blocks take less, but the estimate
@@ -888,6 +919,11 @@ struct Monoid {
     words: usize,
     planes: usize,
     letters: Vec<Vec<u64>>,
+    /// The accepting component of each state, as from [`accepting_reach`].
+    component_of: Vec<usize>,
+    /// The states of each accepting component, by its least member, and
+    /// last an empty set for the states in none.
+    members: Vec<Vec<u64>>,
     row_ids: HashMap<Rc<[u64]>, u32, BuildHasherDefault<WordHasher>>,
     rows: Vec<Rc<[u64]>>,
     /// The id of row r stepped by letter a, at `r * letters + a`, or
@@ -1002,8 +1038,20 @@ impl Lists {
 const ENTRY_BYTES: usize = 160;
 
 impl Monoid {
-    fn new(n: usize, all_marks: Marks, letters: &[Letter], budget: Budget) -> Self {
+    fn new(
+        n: usize,
+        all_marks: Marks,
+        letters: &[Letter],
+        components: &[usize],
+        budget: Budget,
+    ) -> Self {
         let words = n.div_ceil(64).max(1);
+        let mut members = vec![vec![0; words]; n + 1];
+        for (p, &c) in components.iter().enumerate() {
+            if c < n {
+                members[c][p / 64] |= 1 << (p % 64);
+            }
+        }
         let planes = 1 + all_marks.count_ones() as usize;
         let letters = letters
             .iter()
@@ -1025,6 +1073,8 @@ impl Monoid {
             words,
             planes,
             letters,
+            component_of: components.to_vec(),
+            members,
             row_ids: HashMap::default(),
             rows: Vec::new(),
             row_steps: Vec::new(),
@@ -1046,7 +1096,7 @@ impl Monoid {
         if let Some(&id) = self.row_ids.get(row) {
             return id;
         }
-        self.bytes += 8 * row.len() + 4 * self.letters.len() + ENTRY_BYTES;
+        self.bytes += 8 * (row.len() - 1) + 4 * self.letters.len() + ENTRY_BYTES;
         let row: Rc<[u64]> = row.into();
         let id = self.rows.len() as u32;
         self.rows.push(row.clone());
@@ -1080,8 +1130,9 @@ impl Monoid {
     fn identity(&mut self) -> usize {
         let mut rows: Vec<u32> = (0..self.n)
             .map(|p| {
-                let mut row = vec![0; self.planes * self.words];
+                let mut row = vec![0; self.planes * self.words + 1];
                 row[p / 64] |= 1 << (p % 64);
+                row[self.planes * self.words] = self.component_of[p] as u64;
                 self.intern_row(&row)
             })
             .collect();
@@ -1185,7 +1236,8 @@ impl Monoid {
         }
         let (words, stride) = (self.words, self.planes * self.words);
         let (from, letter) = (&self.rows[row as usize], &self.letters[index]);
-        let mut out = vec![0; stride];
+        let mut out = vec![0; stride + 1];
+        let component = from[stride];
         for (w, &word) in from[..words].iter().enumerate() {
             let mut rest = word;
             while rest != 0 {
@@ -1214,6 +1266,13 @@ impl Monoid {
                 }
             }
         }
+        let members = &self.members[component as usize];
+        for plane in 1..self.planes {
+            (out[plane * words..(plane + 1) * words].iter_mut())
+                .zip(members)
+                .for_each(|(a, m)| *a &= m);
+        }
+        out[stride] = component;
         let id = self.intern_row(&out);
         self.row_steps[slot] = id;
         id
@@ -1440,10 +1499,12 @@ fn edge_graph(automaton: &Raw) -> Vec<Vec<(usize, Marks)>> {
 }
 
 /// The nodes of `graph` that reach a cycle collecting every set of
-/// `all_marks`. A node is on such a cycle when it reaches itself and its
-/// strongly connected component, the nodes it reaches that reach it back,
-/// carries every set on an edge inside.
-fn accepting_reach(graph: &[Vec<(usize, Marks)>], all_marks: Marks) -> Vec<bool> {
+/// `all_marks`, and the accepting component of each node. A node is on
+/// such a cycle when it reaches itself and its strongly connected
+/// component, the nodes it reaches that reach it back, carries every set
+/// on an edge inside. The component of a node on such a cycle is its least
+/// member, and every other node gets `graph.len()`.
+fn accepting_reach(graph: &[Vec<(usize, Marks)>], all_marks: Marks) -> (Vec<bool>, Vec<usize>) {
     let n = graph.len();
     // reach[s][t]: t is reachable from s in one step or more.
     let mut reach = vec![vec![false; n]; n];
@@ -1473,9 +1534,16 @@ fn accepting_reach(graph: &[Vec<(usize, Marks)>], all_marks: Marks) -> Vec<bool>
             marks & all_marks == all_marks
         })
         .collect();
-    (0..n)
+    let live = (0..n)
         .map(|s| on_cycle[s] || (0..n).any(|t| reach[s][t] && on_cycle[t]))
-        .collect()
+        .collect();
+    let components = (0..n)
+        .map(|s| match on_cycle[s] {
+            true => (0..n).find(|&t| reach[s][t] && reach[t][s]).unwrap_or(s),
+            false => n,
+        })
+        .collect();
+    (live, components)
 }
 
 /// `guard` with the APs it mentions renumbered `0..m` in index order, and
@@ -1678,20 +1746,81 @@ mod tests {
         // A monoid past its budget is a failed count, not a wrong one.
         let within = |bytes, work| Budget { bytes, work };
         let error = counter
-            .log_count_within(&infinitely, 1, within(ENTRY_BYTES, COUNT_WORK))
+            .log_count_within(&infinitely, 1, within(ENTRY_BYTES, COUNT_WORK), true)
             .unwrap_err();
         assert!(error.contains("transition monoid"), "{error}");
         assert!(counter
-            .log_count_within(&infinitely, 1, within(4096, COUNT_WORK))
+            .log_count_within(&infinitely, 1, within(4096, COUNT_WORK), true)
             .is_ok());
         // So is a count past its work budget.
         let error = counter
-            .log_count_within(&infinitely, 1, within(MONOID_BYTES, 10))
+            .log_count_within(&infinitely, 1, within(MONOID_BYTES, 10), true)
             .unwrap_err();
         assert!(error.contains("steps"), "{error}");
         assert!(counter
-            .log_count_within(&infinitely, 1, within(MONOID_BYTES, 1000))
+            .log_count_within(&infinitely, 1, within(MONOID_BYTES, 1000), true)
             .is_ok());
+    }
+
+    #[test]
+    fn cutting_rows_to_accepting_components_keeps_every_count() {
+        // Random automata of 1 to 8 states over two atoms, with two
+        // acceptance sets marked at random on edges and on states, so many
+        // marks lie outside every accepting component.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let limits = Limits {
+            timeout: Duration::from_secs(1),
+            memory_bytes: 1 << 30,
+        };
+        let mut counter = Counter::new(&Formula::tt(), Semantics::Infinite, limits);
+        let guards = [
+            Guard::True,
+            Guard::Ap(0),
+            Guard::Not(ap(0)),
+            Guard::Ap(1),
+            Guard::And(ap(0), ap(1)),
+            Guard::Or(Box::new(Guard::Not(ap(0))), ap(1)),
+        ];
+        let mut accepting = 0;
+        for _ in 0..400 {
+            let n = 1 + (random() % 8) as usize;
+            let edges = (0..n)
+                .map(|_| {
+                    (0..random() % 4)
+                        .map(|_| RawEdge {
+                            guard: guards[(random() % guards.len() as u64) as usize].clone(),
+                            target: (random() % n as u64) as u32,
+                            marks: random() % 4,
+                        })
+                        .collect()
+                })
+                .collect();
+            let automaton = Raw {
+                aps: vec!["a".into(), "b".into()],
+                start: 0,
+                all_marks: 0b11,
+                state_marks: (0..n).map(|_| (random() % 8).saturating_sub(4)).collect(),
+                edges,
+            };
+            let full = Budget::FULL;
+            let cut = counter.log_count_within(&automaton, 2, full, true).unwrap();
+            let whole = counter
+                .log_count_within(&automaton, 2, full, false)
+                .unwrap();
+            assert!(
+                cut == whole || (cut - whole).abs() < 1e-9,
+                "{cut} against {whole} on {automaton:?}"
+            );
+            accepting += usize::from(cut.is_finite());
+        }
+        // Enough of the automata accept something for the check to bite.
+        assert!(accepting > 100, "{accepting} automata accept a lasso");
     }
 
     #[test]

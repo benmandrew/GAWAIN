@@ -1,6 +1,7 @@
-//! The weakening search: a genetic loop over single LTL formulas, scored by
+//! The repair search: a genetic loop over single LTL formulas, scored by
 //! the oracle and selected under NSGA-II, then an output gate that keeps
-//! only true, maximal weakenings of the input.
+//! only true, non-trivial, maximal repairs of the input, each flagged with
+//! whether it weakens the input.
 //!
 //! One generation breeds one offspring per population slot (crossover, then
 //! mutation, then `simplify`), filters them (repeats, bloat, validity),
@@ -12,22 +13,31 @@
 //! [`random_search`] is the baseline without selection: the same breeding,
 //! filters and scores, with each parent drawn uniformly from every
 //! candidate kept so far, and one NSGA-II cut at the end.
+//!
+//! Three of PEREDUR's order-directed features are opt-in arms here, each off
+//! by default: [`Steering::Gated`] picks the monotone direction from the
+//! parent's status, [`Params::demotion`] moves a strictly implied holder
+//! one front down ([`demotion`]), and [`gate_climbed`] climbs each repair
+//! through proved strengthenings before the gate's last maximality step.
+//! See "PEREDUR's order features" in `docs/dev/order-search.md`.
 
+pub mod demotion;
 pub mod grade;
 pub mod nsga2;
 mod operators;
 mod rng;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
+pub use demotion::{Demoter, DemotionCounts};
 pub use grade::{GradeCounts, Grader, Status};
-pub use operators::{crossover, monotone_rewrite, mutate, Direction};
+pub use operators::{crossover, monotone_outcomes, monotone_rewrite, mutate, Direction, RuleSet};
 pub use rng::Rng;
 
 use crate::count::Counter;
-use crate::ltl::{BinaryOp, Formula, Node, UnaryOp};
+use crate::ltl::{BinaryOp, CanonicalMemo, Formula, Node, UnaryOp};
 use crate::oracle::process::Limits;
 use crate::oracle::{implications_each, simplifications, Backend, Oracle, Semantics, Verdict};
 
@@ -61,16 +71,19 @@ pub struct Params {
     /// The chance that a mutation is a [`monotone_rewrite`], in [0, 1].
     /// PEREDUR's `p_monotone` default is 0.25.
     pub p_monotone: f64,
-    /// Whether every monotone rewrite weakens, in place of a fair coin.
-    pub weaken_only: bool,
-    /// Whether a candidate that holds but that φ is not proved to imply
-    /// scores status 0, as one that fails ([`drop_valid`]).
-    pub weakening: bool,
+    /// How a monotone rewrite picks its direction.
+    pub steering: Steering,
+    /// The monotone rules mutation draws from.
+    pub rules: RuleSet,
+    /// Whether a holder that another holder of the pool strictly implies
+    /// moves one front down at selection ([`demotion`]). [`random_search`]
+    /// has no selection during the run, so it ignores this.
+    pub demotion: bool,
 }
 
 impl Params {
     /// A run of `generations` rounds of `population`, with the default
-    /// status, PEREDUR's default rates and the weakening filter.
+    /// status and PEREDUR's default rates.
     pub fn new(generations: usize, population: usize) -> Self {
         Params {
             generations,
@@ -78,10 +91,27 @@ impl Params {
             status: Status::default(),
             crossover_rate: 0.1,
             p_monotone: 0.25,
-            weaken_only: false,
-            weakening: true,
+            steering: Steering::Coin,
+            rules: RuleSet::Peredur,
+            demotion: false,
         }
     }
+}
+
+/// How a monotone rewrite picks its direction. The coin is drawn under
+/// every variant, so the rest of the random stream does not depend on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Steering {
+    /// A fair coin, as PEREDUR's default.
+    #[default]
+    Coin,
+    /// Always [`Direction::Weaken`], the `weaken-walk` arm.
+    Weaken,
+    /// From the parent's status, as PEREDUR's `direction_gated`: a parent
+    /// that holds strengthens and any other weakens. An unknown verdict
+    /// scores below 1, so its parent weakens. A child that was crossed keeps the coin, since its
+    /// first parent's status says little about it.
+    Gated,
 }
 
 /// A candidate with its objective vector, indexed by [`STATUS`],
@@ -102,32 +132,88 @@ impl Scored {
     }
 }
 
+/// The counting thread of one search, which runs
+/// [`Counter::similarities`] for every [`score`] call in it.
+///
+/// One thread per search, not per call, so the counter's allocations stay
+/// in one malloc arena. With a thread per generation, glibc spread them
+/// over new arenas, each keeping the automata freed into it, and RSS on the
+/// Nim traces passed 3 GB in the search phase with about 590 MB live.
+struct Counting {
+    jobs: mpsc::Sender<Vec<Formula>>,
+    results: mpsc::Receiver<Vec<f64>>,
+    wait: Duration,
+}
+
+impl Counting {
+    /// Runs `body` with a counting thread over `counter`, then records in
+    /// `counter` how long `body` waited for it.
+    fn run<R>(counter: &mut Counter, body: impl FnOnce(&mut Counting) -> R) -> R {
+        let (jobs, inbox) = mpsc::channel::<Vec<Formula>>();
+        let (outbox, results) = mpsc::channel();
+        let worker_counter = &mut *counter;
+        let (result, wait) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                for candidates in inbox {
+                    if outbox
+                        .send(worker_counter.similarities(&candidates))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let mut counting = Counting {
+                jobs,
+                results,
+                wait: Duration::ZERO,
+            };
+            let result = body(&mut counting);
+            let wait = counting.wait;
+            // Closing the channel ends the worker's loop.
+            drop(counting);
+            worker.join().expect("the counting thread");
+            (result, wait)
+        });
+        counter.record_wait(wait);
+        result
+    }
+
+    /// Hands `candidates` to the counting thread.
+    fn start(&self, candidates: &[Formula]) {
+        let sent = self.jobs.send(candidates.to_vec());
+        sent.expect("the counting thread");
+    }
+
+    /// The similarities of the last batch started, adding the time since
+    /// `since` to the wait.
+    fn finish(&mut self, since: Instant) -> Vec<f64> {
+        let semantic = self.results.recv().expect("the counting thread");
+        self.wait += since.elapsed();
+        semantic
+    }
+}
+
 /// Scores `candidates` against the input `phi`: the oracle's status,
-/// syntactic similarity and model-counting similarity. The counts run on a
-/// second thread while the oracle checks the candidates one by one, so
-/// their `ltl2tgba` exec overlaps the model checker's.
-pub fn score<B: Backend>(
+/// syntactic similarity and model-counting similarity. The counts run on
+/// the counting thread while the oracle checks the candidates, so their
+/// `ltl2tgba` exec overlaps the model checker's.
+fn score<B: Backend>(
     candidates: Vec<Formula>,
     phi: &Formula,
     oracle: &mut Oracle<B>,
-    counter: &mut Counter,
+    counting: &mut Counting,
 ) -> Vec<Scored> {
-    let (semantic, statuses, wait) = std::thread::scope(|scope| {
-        let counting = scope.spawn(|| counter.similarities(&candidates));
-        let statuses: Vec<f64> = candidates
-            .iter()
-            .map(|candidate| match oracle.check(candidate) {
-                Verdict::Holds => 1.0,
-                // Unknown scores as a failure. The oracle memoises it, so
-                // a formula that comes back costs nothing again.
-                Verdict::Fails(_) | Verdict::Unknown(_) => 0.0,
-            })
-            .collect();
-        let checked = Instant::now();
-        let semantic = counting.join().expect("the counting thread");
-        (semantic, statuses, checked.elapsed())
-    });
-    counter.record_wait(wait);
+    counting.start(&candidates);
+    let statuses: Vec<f64> = (oracle.check_all(&candidates).into_iter())
+        .map(|verdict| match verdict {
+            Verdict::Holds => 1.0,
+            // Unknown scores as a failure. The oracle memoises it, so a
+            // formula that comes back costs nothing again.
+            Verdict::Fails(_) | Verdict::Unknown(_) => 0.0,
+        })
+        .collect();
+    let semantic = counting.finish(Instant::now());
     candidates
         .into_iter()
         .zip(statuses)
@@ -149,6 +235,8 @@ pub struct Budget {
     pub bred: usize,
     /// Of those, the candidates that passed [`filter`] and were scored.
     pub scored: usize,
+    /// What [`Params::demotion`] did, all zero when it is off.
+    pub demotion: DemotionCounts,
 }
 
 /// Runs the search from `phi` and returns the final population, best first,
@@ -173,25 +261,46 @@ pub fn search<B: Backend>(
             grader.rescore(pool, oracle.lassos());
         }
     };
-    let mut population = score(vec![phi.clone()], phi, oracle, counter);
-    let mut budget = Budget { bred: 1, scored: 1 };
-    regrade(&mut population, oracle);
-    population = select(population, params.population, params.status);
-    for _ in 0..params.generations {
-        let parents: Vec<&Scored> = population.iter().collect();
-        let offspring = filter(breed(&parents, &population, &atoms, &params, rng), phi);
-        budget.bred += parents.len();
-        budget.scored += offspring.len();
-        let scored = score(offspring, phi, oracle, counter);
-        population.extend(drop_valid(
-            scored,
-            invariant,
-            params.weakening.then_some(phi),
-            oracle.semantics(),
-            spot_limits,
-        ));
+    let mut demoter =
+        (params.demotion).then(|| Demoter::new(&atoms, oracle.semantics(), spot_limits));
+    let (population, mut budget) = Counting::run(counter, |counting| {
+        let mut population = score(vec![phi.clone()], phi, oracle, counting);
+        let mut budget = Budget {
+            bred: 1,
+            scored: 1,
+            ..Budget::default()
+        };
         regrade(&mut population, oracle);
-        population = select(population, params.population, params.status);
+        population = select_with(
+            population,
+            params.population,
+            params.status,
+            demoter.as_mut(),
+        );
+        for _ in 0..params.generations {
+            let parents: Vec<&Scored> = population.iter().collect();
+            let offspring = filter(breed(&parents, &population, &atoms, &params, rng), phi);
+            budget.bred += parents.len();
+            budget.scored += offspring.len();
+            let scored = score(offspring, phi, oracle, counting);
+            population.extend(drop_valid(
+                scored,
+                invariant,
+                oracle.semantics(),
+                spot_limits,
+            ));
+            regrade(&mut population, oracle);
+            population = select_with(
+                population,
+                params.population,
+                params.status,
+                demoter.as_mut(),
+            );
+        }
+        (population, budget)
+    });
+    if let Some(demoter) = demoter {
+        budget.demotion = demoter.counts();
     }
     (population, grader.counts(), budget)
 }
@@ -215,28 +324,35 @@ pub fn random_search<B: Backend>(
     assert!(params.population >= 1, "the population needs a member");
     let atoms: Vec<Arc<str>> = phi.atoms().into_iter().collect();
     let mut grader = Grader::new(phi);
-    let mut archive = score(vec![phi.clone()], phi, oracle, counter);
-    let mut seen: HashSet<Formula> = archive.iter().map(|s| s.formula.canonical()).collect();
-    let mut budget = Budget { bred: 1, scored: 1 };
-    for _ in 0..params.generations {
-        let drawn = draw_parents(archive.len(), params.population, rng);
-        let parents: Vec<&Scored> = drawn.into_iter().map(|i| &archive[i]).collect();
-        let offspring = filter(breed(&parents, &archive, &atoms, &params, rng), phi);
-        budget.bred += parents.len();
-        budget.scored += offspring.len();
-        let scored = score(offspring, phi, oracle, counter);
-        let kept = drop_valid(
-            scored,
-            invariant,
-            params.weakening.then_some(phi),
-            oracle.semantics(),
-            spot_limits,
-        );
-        archive.extend(
-            kept.into_iter()
-                .filter(|s| seen.insert(s.formula.canonical())),
-        );
-    }
+    let (mut archive, budget) = Counting::run(counter, |counting| {
+        let mut archive = score(vec![phi.clone()], phi, oracle, counting);
+        // `seen` keeps a key per archive member for the run; the memo lets
+        // a child's key share the canonical subtrees of its parents'.
+        let mut memo = CanonicalMemo::default();
+        let mut seen: HashSet<Formula> = archive
+            .iter()
+            .map(|s| s.formula.canonical_shared(&mut memo))
+            .collect();
+        let mut budget = Budget {
+            bred: 1,
+            scored: 1,
+            ..Budget::default()
+        };
+        for _ in 0..params.generations {
+            let drawn = draw_parents(archive.len(), params.population, rng);
+            let parents: Vec<&Scored> = drawn.into_iter().map(|i| &archive[i]).collect();
+            let offspring = filter(breed(&parents, &archive, &atoms, &params, rng), phi);
+            budget.bred += parents.len();
+            budget.scored += offspring.len();
+            let scored = score(offspring, phi, oracle, counting);
+            let kept = drop_valid(scored, invariant, oracle.semantics(), spot_limits);
+            archive.extend(
+                kept.into_iter()
+                    .filter(|s| seen.insert(s.formula.canonical_shared(&mut memo))),
+            );
+        }
+        (archive, budget)
+    });
     if params.status.graded() {
         grader.rescore(&mut archive, oracle.lassos());
     }
@@ -252,7 +368,8 @@ fn draw_parents(len: usize, n: usize, rng: &mut Rng) -> Vec<usize> {
 /// One offspring per slot of `parents`. Each starts as its slot's parent,
 /// is crossed with a partner drawn uniformly from `partners` at
 /// `params.crossover_rate`, mutated at [`MUTATION_RATE`] with monotone
-/// share `params.p_monotone`, then simplified.
+/// share `params.p_monotone` in the direction `params.steering` gives, then
+/// simplified.
 /// Crossover and mutation interleave per slot, so this stays one pass.
 fn breed(
     parents: &[&Scored],
@@ -264,12 +381,20 @@ fn breed(
     let mut offspring = Vec::with_capacity(parents.len());
     for parent in parents {
         let mut child = parent.formula.clone();
-        if rng.chance(params.crossover_rate) {
+        let crossed = rng.chance(params.crossover_rate);
+        if crossed {
             let partner = rng.below(partners.len());
             child = crossover(&child, &partners[partner].formula, rng);
         }
+        let forced = match params.steering {
+            Steering::Coin => None,
+            Steering::Weaken => Some(Direction::Weaken),
+            Steering::Gated if crossed => None,
+            Steering::Gated if parent.holds() => Some(Direction::Strengthen),
+            Steering::Gated => Some(Direction::Weaken),
+        };
         if rng.chance(MUTATION_RATE) {
-            child = mutate(&child, atoms, params.p_monotone, params.weaken_only, rng);
+            child = mutate(&child, atoms, params.p_monotone, forced, params.rules, rng);
         }
         offspring.push(child.simplify());
     }
@@ -283,9 +408,12 @@ fn breed(
 pub fn filter(offspring: Vec<Formula>, phi: &Formula) -> Vec<Formula> {
     let cap = BLOAT_RATIO * phi.n_subformulae();
     let mut seen = HashSet::new();
+    // The climb passes in every outcome of one formula, which share all but
+    // a path of it; the memo keeps their keys from each being a full copy.
+    let mut memo = CanonicalMemo::default();
     offspring
         .into_iter()
-        .filter(|candidate| seen.insert(candidate.canonical()))
+        .filter(|candidate| seen.insert(candidate.canonical_shared(&mut memo)))
         .filter(|candidate| candidate.n_subformulae() <= cap)
         .filter(|candidate| !matches!(candidate.simplify().node(), Node::True))
         .collect()
@@ -307,46 +435,27 @@ pub fn filter(offspring: Vec<Formula>, phi: &Formula) -> Vec<Formula> {
 /// large LTLf formulas validity is the expensive question, and this asks
 /// it of fewer formulas; see "Slow implication batches" in
 /// `docs/dev/trace-sets.md`.
-///
-/// With `weakens` = φ, the same exec also asks whether φ implies each
-/// candidate that holds, and one that φ is not proved to imply scores
-/// status 0, as a candidate that fails on M does. The gate reports only
-/// proved weakenings, so such a candidate can never be a repair, but it
-/// still breeds. Here an unanswered pair demotes its candidate, as an
-/// unknown model-checking verdict scores below 1.
 pub fn drop_valid(
     scored: Vec<Scored>,
     invariant: &Formula,
-    weakens: Option<&Formula>,
     semantics: Semantics,
     limits: Limits,
 ) -> Vec<Scored> {
     let holding: Vec<usize> = (0..scored.len()).filter(|&i| scored[i].holds()).collect();
-    let width = 1 + usize::from(weakens.is_some());
     let pairs: Vec<(&Formula, &Formula)> = holding
         .iter()
-        .flat_map(|&i| {
-            let formula = &scored[i].formula;
-            std::iter::once((invariant, formula)).chain(weakens.map(|phi| (phi, formula)))
-        })
+        .map(|&i| (invariant, &scored[i].formula))
         .collect();
     let (proved, _) = implications_each(&pairs, semantics, limits);
     let mut valid = vec![false; scored.len()];
-    let mut weakening = vec![true; scored.len()];
-    for (&i, proved) in holding.iter().zip(proved.chunks(width)) {
-        valid[i] = proved[0];
-        weakening[i] = proved.get(1).copied().unwrap_or(true);
+    for (&i, proved) in holding.iter().zip(proved) {
+        valid[i] = proved;
     }
     scored
         .into_iter()
         .enumerate()
         .filter(|&(i, _)| !valid[i])
-        .map(|(i, mut s)| {
-            if !weakening[i] {
-                s.objectives[STATUS] = 0.0;
-            }
-            s
-        })
+        .map(|(_, s)| s)
         .collect()
 }
 
@@ -386,6 +495,19 @@ pub fn invariant(groups: &[Vec<Arc<str>>]) -> Formula {
 /// holders fill the rest; a pool short of either kind leaves its slots to
 /// the other.
 pub fn select(pool: Vec<Scored>, size: usize, status: Status) -> Vec<Scored> {
+    select_with(pool, size, status, None)
+}
+
+/// [`select`], with each distinct holder that `demoter` finds strictly
+/// implied by another moved one front down. Under a feasible-first status
+/// a demoted holder can share a front number with candidates that fail, and
+/// the holders and the rest are still cut apart by [`Scored::holds`].
+fn select_with(
+    pool: Vec<Scored>,
+    size: usize,
+    status: Status,
+    demoter: Option<&mut Demoter>,
+) -> Vec<Scored> {
     let mut seen = HashSet::new();
     let distinct: Vec<Scored> = pool
         .into_iter()
@@ -395,7 +517,8 @@ pub fn select(pool: Vec<Scored>, size: usize, status: Status) -> Vec<Scored> {
     let feasible: Vec<bool> = (distinct.iter())
         .map(|s| !status.feasible_first() || s.holds())
         .collect();
-    let (order, ranks) = nsga2::crowded_order(&objectives, &feasible);
+    let demoted = demoter.map_or_else(Vec::new, |d| d.demoted(&distinct));
+    let (order, ranks) = nsga2::crowded_order(&objectives, &feasible, &demoted);
     if order.len() >= size {
         // Fronts never mix the two kinds, so each kind's part of `order`
         // is its own crowded order.
@@ -424,12 +547,13 @@ pub fn select(pool: Vec<Scored>, size: usize, status: Status) -> Vec<Scored> {
         .collect()
 }
 
-/// A reported weakening.
+/// A reported repair.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repair {
-    /// φ', with M ⊨ φ' proved, and φ ⇒ φ' too under [`Report::Weakenings`].
+    /// φ', with M ⊨ φ' proved.
     pub formula: Formula,
-    /// Whether φ ⇒ φ' is proved. Always true under [`Report::Weakenings`].
+    /// Whether Spot proves φ ⇒ φ', so that φ' is a weakening of φ. A flag
+    /// for the reader, never a reason to drop it.
     pub weakening: bool,
     /// Its syntactic similarity to φ.
     pub similarity: f64,
@@ -459,7 +583,7 @@ pub struct Vacuity {
 pub struct Gate {
     /// The maximal repairs, most similar to φ first.
     pub repairs: Vec<Repair>,
-    /// One reason per Spot batch that failed. A failed weakening batch drops
+    /// One reason per Spot batch that failed. A failed validity batch drops
     /// every candidate; a failed maximality batch drops none; a failed
     /// simplification batch leaves every repair unsimplified.
     pub errors: Vec<String>,
@@ -467,20 +591,6 @@ pub struct Gate {
     pub vacuity: VacuityCounts,
     /// The implication pairs that the maximality step asked Spot about.
     pub pruning_pairs: usize,
-}
-
-/// Which candidates the [`gate`] may report.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Report {
-    /// Only proved weakenings of φ, the problem as `PLAN.md` states it.
-    #[default]
-    Weakenings,
-    /// Any candidate that holds and is not valid, as PEREDUR's repairs need
-    /// not weaken the original ("Repair mode" in `docs/dev/search.md`).
-    /// Maximality runs within the weakenings and within the rest
-    /// separately, so a candidate that φ does not imply never drops a
-    /// weakening.
-    Any,
 }
 
 /// The cost of the gate's vacuity flags.
@@ -524,7 +634,7 @@ pub fn vacuity<B: Backend>(
     found
 }
 
-/// Survivors that [`maximal`] takes per batch. One `ltlfilt` exec per
+/// Survivors that [`maximal_set`] takes per batch. One `ltlfilt` exec per
 /// survivor cost more than the pairs it saved on the model sets, while
 /// every pair at once spent seconds on slow LTLf pairs ("Incremental
 /// maximality" in `docs/dev/search.md`).
@@ -542,7 +652,7 @@ pub const MAXIMAL_BATCH: usize = 8;
 /// candidate that a member implies drops, and otherwise it joins and
 /// evicts the members it implies. With exact verdicts the result equals
 /// the all-pairs one, since implication is transitive.
-pub fn maximal(n: usize, mut ask: impl FnMut(&[(usize, usize)]) -> Vec<bool>) -> Vec<bool> {
+pub fn maximal_set(n: usize, mut ask: impl FnMut(&[(usize, usize)]) -> Vec<bool>) -> Vec<bool> {
     let mut members: Vec<usize> = Vec::new();
     let mut start = 0;
     while start < n {
@@ -576,15 +686,15 @@ pub fn maximal(n: usize, mut ask: impl FnMut(&[(usize, usize)]) -> Vec<bool>) ->
 }
 
 /// The output gate. From `population`, keeps the distinct candidates that M
-/// satisfies, that `phi` implies (under [`Report::Weakenings`]) and that
-/// Spot does not prove valid modulo
-/// the encoding `invariant` (one batch under `limits`; a candidate whose
-/// pair Spot cannot decide drops). Then it keeps only the maximal ones: a
-/// candidate implied by another survivor is dropped ([`maximal`], one batch
-/// per [`MAXIMAL_BATCH`] survivors under `pruning`, since an undecided pair only keeps a
-/// candidate). Of two
-/// equivalent survivors the one more similar to φ stays, then the smaller
-/// in formula order. "Not proved" never counts as proved. Last, it flags
+/// satisfies and that Spot does not prove valid modulo the encoding
+/// `invariant` (one batch under `limits`; a candidate whose pair Spot
+/// cannot decide drops), and flags each that Spot proves `phi` implies
+/// ([`Repair::weakening`]). Then it keeps only the maximal ones, in one set
+/// over weakenings and the rest alike: a candidate implied by another
+/// survivor is dropped ([`maximal_set`], one batch per [`MAXIMAL_BATCH`]
+/// survivors under `pruning`, since an undecided pair only keeps a
+/// candidate). Of two equivalent survivors the one more similar to φ
+/// stays, then the smaller in formula order. "Not proved" never counts as proved. Last, it flags
 /// where each repair is [`vacuity`]-vacuous on M, through `oracle`, and
 /// gives each its [`simplified`] form, in one more batch under `limits`.
 /// Every implication is decided under the oracle's [`Semantics`].
@@ -595,18 +705,184 @@ pub fn gate<B: Backend>(
     oracle: &mut Oracle<B>,
     limits: Limits,
     pruning: Limits,
-    output: Report,
 ) -> Gate {
     let mut gate = Gate::default();
     let semantics = oracle.semantics();
+    gate.repairs = survivors(
+        phi, population, invariant, semantics, limits, pruning, &mut gate,
+    );
+    finish(&mut gate, oracle, limits);
+    gate
+}
+
+/// What the output climb did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClimbCounts {
+    /// Strengthenings taken, over every repair.
+    pub steps: u64,
+    /// Distinct strengthenings sent to the oracle.
+    pub checked: u64,
+    /// Implication pairs sent to Spot.
+    pub pairs: u64,
+}
+
+/// The most strengthenings one repair's climb takes. Each step is strict,
+/// so this only bounds a climb through a long chain of equivalents that
+/// Spot could not decide.
+const MAX_CLIMB_STEPS: usize = 32;
+/// The holders of one climb step whose implications go to Spot in one
+/// exec. A step stops at its first pass, so a small batch checks few
+/// candidates past it, and two pairs a holder keep the exec well inside
+/// its limit.
+const CLIMB_BATCH: usize = 8;
+
+/// [`gate`] with PEREDUR's output climb (`climb_output`) between the two
+/// maximality steps. Each maximal repair r climbs: every strengthening
+/// [`monotone_outcomes`] lists under `rules`, with each literal over φ's
+/// atoms as the added operand, that passes [`filter`] and has not been
+/// seen is a candidate. Each candidate c implies r by the rule's
+/// soundness. Of the candidates that `oracle` says hold, the ones for which
+/// Spot proves φ ∧ r ⇒ c and does not prove r ⇒ c are the strict repairs
+/// one step up: c drops only behaviours that φ forbids too, so φ ∧ c ≡
+/// φ ∧ r, and for a weakening r, where φ ∧ r ≡ φ, the test is φ ⇒ c
+/// ("The output climb" in `docs/dev/search.md`). The one most similar to
+/// φ (then the smaller in formula order) becomes r, until no step passes. The candidates are
+/// checked in that order and the step stops at the first to pass, so the
+/// ones after it are never checked. A strengthening of a
+/// repair is valid modulo `invariant` only if the repair is, so no
+/// validity check is needed. The tops are scored by `counter` and join the
+/// repairs, and the gate's maximality step runs again over both, before
+/// the vacuity flags and the simplified forms.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_climbed<B: Backend>(
+    phi: &Formula,
+    population: &[Scored],
+    invariant: &Formula,
+    oracle: &mut Oracle<B>,
+    counter: &mut Counter,
+    rules: RuleSet,
+    limits: Limits,
+    pruning: Limits,
+) -> (Gate, ClimbCounts) {
+    let mut gate = Gate::default();
+    let semantics = oracle.semantics();
+    let repairs = survivors(
+        phi, population, invariant, semantics, limits, pruning, &mut gate,
+    );
+    let literals: Vec<Formula> = phi
+        .atoms()
+        .into_iter()
+        .flat_map(|a| {
+            let atom = Formula::atom(&a);
+            [atom.clone(), Formula::unary(UnaryOp::Not, atom)]
+        })
+        .collect();
+    // `seen` lives for the whole climb and takes every outcome of every
+    // step, checked or not, so it holds digests of the canonical forms and
+    // no trees. A digest collision only skips a candidate. The memo lasts
+    // one step: its keys hold the step's outcomes alive, and the outcomes
+    // of one step share all but a path with `current`, so that is where it
+    // saves. A memo for the whole climb grew past 8 GB on the Nim traces.
+    let mut seen: HashSet<(u64, usize)> = population
+        .iter()
+        .map(|s| s.formula.canonical().digest())
+        .collect();
+    let mut counts = ClimbCounts::default();
+    let mut tops: Vec<Formula> = Vec::new();
+    for repair in &repairs {
+        let mut current = repair.formula.clone();
+        for _ in 0..MAX_CLIMB_STEPS {
+            let both = Formula::binary(BinaryOp::And, phi.clone(), current.clone());
+            let mut memo = CanonicalMemo::default();
+            let outcomes: Vec<Formula> = literals
+                .iter()
+                .flat_map(|l| monotone_outcomes(&current, Direction::Strengthen, rules, l))
+                .map(|c| c.simplify())
+                .collect();
+            let mut fresh: Vec<(f64, Formula)> = filter(outcomes, phi)
+                .into_iter()
+                .filter(|c| seen.insert(c.canonical_shared(&mut memo).digest()))
+                .map(|c| (c.syntactic_similarity(phi), c))
+                .collect();
+            // Most similar first, then the smaller, so the first one to pass
+            // is the step. Spot sees the holders a few at a time, which
+            // keeps each exec small and stops at that first pass.
+            fresh.sort_by(|(sa, a), (sb, b)| sb.total_cmp(sa).then_with(|| a.cmp(b)));
+            let mut best = None;
+            let mut holding = Vec::new();
+            for (i, (_, c)) in fresh.iter().enumerate() {
+                counts.checked += 1;
+                if matches!(oracle.check(c), Verdict::Holds) {
+                    holding.push(c);
+                }
+                if holding.is_empty() || holding.len() < CLIMB_BATCH && i + 1 < fresh.len() {
+                    continue;
+                }
+                let pairs: Vec<(&Formula, &Formula)> = holding
+                    .iter()
+                    .flat_map(|&c| [(&both, c), (&current, c)])
+                    .collect();
+                counts.pairs += pairs.len() as u64;
+                let (proved, error) = implications_each(&pairs, semantics, limits);
+                gate.errors.extend(error);
+                best = holding
+                    .iter()
+                    .zip(proved.chunks(2))
+                    .find(|(_, proved)| proved[0] && !proved[1])
+                    .map(|(&c, _)| c.clone());
+                if best.is_some() {
+                    break;
+                }
+                holding.clear();
+            }
+            match best {
+                Some(c) => {
+                    current = c;
+                    counts.steps += 1;
+                }
+                None => break,
+            }
+        }
+        if current != repair.formula && !tops.contains(&current) {
+            tops.push(current);
+        }
+    }
+    let mut pool: Vec<Scored> = repairs
+        .iter()
+        .map(|r| Scored {
+            formula: r.formula.clone(),
+            objectives: vec![1.0, r.similarity, r.semantic],
+        })
+        .collect();
+    pool.extend(Counting::run(counter, |counting| {
+        score(tops, phi, oracle, counting)
+    }));
+    gate.repairs = survivors(phi, &pool, invariant, semantics, limits, pruning, &mut gate);
+    finish(&mut gate, oracle, limits);
+    (gate, counts)
+}
+
+/// The gate's two Spot steps: the distinct holders of `population` that
+/// are not valid modulo `invariant`, each flagged with whether `phi`
+/// implies it, then the maximal ones among them, most similar to φ first.
+/// Batch errors and the maximality pairs go to `gate`.
+fn survivors(
+    phi: &Formula,
+    population: &[Scored],
+    invariant: &Formula,
+    semantics: Semantics,
+    limits: Limits,
+    pruning: Limits,
+    gate: &mut Gate,
+) -> Vec<Repair> {
     let mut seen = HashSet::new();
     let holding: Vec<&Scored> = population
         .iter()
         .filter(|s| s.holds() && seen.insert(s.formula.canonical()))
         .collect();
-    // Pair 2k asks whether φ implies candidate k, pair 2k + 1 whether
-    // candidate k is valid modulo the invariant, which the search's filter
-    // may have let through on a failed batch.
+    // Pair 2k asks whether φ implies candidate k, for its flag, and pair
+    // 2k + 1 whether candidate k is valid modulo the invariant, which the
+    // search's filter may have let through on a failed batch.
     let pairs: Vec<(&Formula, &Formula)> = holding
         .iter()
         .flat_map(|s| [(phi, &s.formula), (invariant, &s.formula)])
@@ -616,7 +892,7 @@ pub fn gate<B: Backend>(
     let mut candidates: Vec<Repair> = holding
         .iter()
         .zip(proved.chunks(2))
-        .filter(|(_, proved)| (proved[0] || output == Report::Any) && !proved[1])
+        .filter(|(_, proved)| !proved[1])
         .map(|(s, proved)| Repair {
             formula: s.formula.clone(),
             weakening: proved[0],
@@ -631,31 +907,29 @@ pub fn gate<B: Backend>(
             .total_cmp(&a.similarity)
             .then_with(|| a.formula.cmp(&b.formula))
     });
-    let mut kept = vec![false; candidates.len()];
-    for weakening in [true, false] {
-        let class: Vec<usize> = (0..candidates.len())
-            .filter(|&i| candidates[i].weakening == weakening)
+    let kept = maximal_set(candidates.len(), |pairs| {
+        gate.pruning_pairs += pairs.len();
+        let pairs: Vec<(&Formula, &Formula)> = pairs
+            .iter()
+            .map(|&(i, j)| (&candidates[i].formula, &candidates[j].formula))
             .collect();
-        let maximal = maximal(class.len(), |pairs| {
-            gate.pruning_pairs += pairs.len();
-            let pairs: Vec<(&Formula, &Formula)> = pairs
-                .iter()
-                .map(|&(i, j)| (&candidates[class[i]].formula, &candidates[class[j]].formula))
-                .collect();
-            let (proved, error) = implications_each(&pairs, semantics, pruning);
-            gate.errors.extend(error);
-            proved
-        });
-        for (i, maximal) in class.into_iter().zip(maximal) {
-            kept[i] = maximal;
-        }
-    }
-    gate.repairs = candidates
+        let (proved, error) = implications_each(&pairs, semantics, pruning);
+        gate.errors.extend(error);
+        proved
+    });
+    candidates
         .into_iter()
         .zip(kept)
         .filter(|(_, kept)| *kept)
         .map(|(repair, _)| repair)
-        .collect();
+        .collect()
+}
+
+/// The gate's last steps on its `gate.repairs`: the [`vacuity`] flags
+/// through `oracle`, then the [`simplified`] forms in one batch under
+/// `limits`.
+fn finish<B: Backend>(gate: &mut Gate, oracle: &mut Oracle<B>, limits: Limits) {
+    let semantics = oracle.semantics();
     for repair in &mut gate.repairs {
         repair.vacuity = vacuity(&repair.formula, oracle, &mut gate.vacuity);
     }
@@ -672,7 +946,6 @@ pub fn gate<B: Backend>(
     for (i, repair) in gate.repairs.iter_mut().enumerate() {
         repair.simplified = simplified(&repair.formula, texts.get(i).map(String::as_str));
     }
-    gate
 }
 
 /// How a repair reads once simplified, from `spot`, Spot's text for it.
@@ -709,7 +982,7 @@ mod tests {
                 .map(|j| !(0..n).any(|i| i != j && implies(i, j) && (i < j || !implies(j, i))))
                 .collect();
             let (mut asked, mut calls) = (0, 0);
-            let kept = maximal(n, |pairs| {
+            let kept = maximal_set(n, |pairs| {
                 asked += pairs.len();
                 calls += 1;
                 pairs.iter().map(|&(i, j)| implies(i, j)).collect()
@@ -983,7 +1256,15 @@ mod tests {
                 .map(|p| {
                     assert!(!rng.chance(0.0));
                     assert!(rng.chance(MUTATION_RATE));
-                    mutate(&p.formula, &atoms, params.p_monotone, false, &mut rng).simplify()
+                    mutate(
+                        &p.formula,
+                        &atoms,
+                        params.p_monotone,
+                        None,
+                        params.rules,
+                        &mut rng,
+                    )
+                    .simplify()
                 })
                 .collect();
             assert_eq!(bred, mutated);
@@ -994,5 +1275,46 @@ mod tests {
     fn holds_reads_the_status_objective() {
         assert!(scored("a", 1.0, 0.0).holds());
         assert!(!scored("a", 0.0, 1.0).holds());
+    }
+
+    #[test]
+    fn the_gate_strengthens_holders_and_weakens_the_rest() {
+        // At share 1 and no crossover, each child is its parent's monotone
+        // rewrite after the same draws, in the direction the gate gives.
+        let atoms: Vec<Arc<str>> = ["a", "b"].into_iter().map(Arc::from).collect();
+        let archive = vec![scored("G (a -> X b)", 0.0, 1.0), scored("F b", 1.0, 0.2)];
+        let parents: Vec<&Scored> = vec![&archive[0], &archive[1]];
+        let params = Params {
+            crossover_rate: 0.0,
+            p_monotone: 1.0,
+            steering: Steering::Gated,
+            ..Params::new(1, 2)
+        };
+        for seed in 0..50 {
+            let bred = breed(&parents, &archive, &atoms, &params, &mut Rng::new(seed));
+            let mut rng = Rng::new(seed);
+            let expected: Vec<Formula> = parents
+                .iter()
+                .map(|p| {
+                    assert!(!rng.chance(0.0));
+                    assert!(rng.chance(MUTATION_RATE));
+                    let direction = if p.holds() {
+                        Direction::Strengthen
+                    } else {
+                        Direction::Weaken
+                    };
+                    mutate(
+                        &p.formula,
+                        &atoms,
+                        1.0,
+                        Some(direction),
+                        params.rules,
+                        &mut rng,
+                    )
+                    .simplify()
+                })
+                .collect();
+            assert_eq!(bred, expected);
+        }
     }
 }

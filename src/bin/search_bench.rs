@@ -1,4 +1,4 @@
-//! Runs one weakening search on any back end and prints one JSON line, for
+//! Runs one repair search on any back end and prints one JSON line, for
 //! the binary-against-graded ablation in `docs/dev/search.md` ("Measured
 //! runs"). The `weaken` binary is the user's entry point; this one adds the
 //! other back ends and the status flag.
@@ -8,11 +8,13 @@
 //!     [--atoms a,b,...] [--ltl 'φ'] [--property ID]
 //!     --seed N --generations G --population P
 //!     --status binary|graded|graded-feasible|graded-reserve-D
-//!     [--timeout SECS] [--memory-mb MB] [--degenerate skip|search]
+//!     [--timeout SECS] [--memory-mb MB]
 //!     [--initial ignore|flag|filter] [--search ga|random]
-//!     [--semantic accepted|rejected] [--weakening ignore|demote]
-//!     [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken]
-//!     [--output weakenings|any]
+//!     [--semantic accepted|rejected]
+//!     [--crossover-rate R] [--monotone-share R]
+//!     [--monotone-direction both|weaken|gated] [--rules peredur|ordered]
+//!     [--demotion off|on] [--climb off|on]
+//!     [--abstraction on|off] [--log-queries PATH]
 //! ```
 //!
 //! - `nuxmv`: `--model` is an SMV file, `--atoms` its DEFINEs and `--ltl`
@@ -30,10 +32,9 @@
 //!
 //! Every group keeps only φ's atoms, since mutation draws no other.
 //! `--timeout` and `--memory-mb` bound each back-end call (default 120 s
-//! and 4096 MB). A degenerate instance (M ⊨ ¬φ) is classified and not
-//! searched, unless `--degenerate search` is given: CEGIW's case studies
-//! include degenerate ones, and `bench/baselines_cegiw.py` compares the
-//! two tools there too. `--initial flag` finds the initial-state
+//! and 4096 MB). Every instance but a satisfied one (M ⊨ φ) is searched,
+//! a degenerate one (M ⊨ ¬φ) included, since a repair need not weaken φ.
+//! `--initial flag` finds the initial-state
 //! predicate Init of M over φ's atoms ([`initial`]) and marks each repair
 //! that I ∧ Init implies; `--initial filter` also puts I ∧ Init in place of
 //! I in the search's validity filter and the gate, so those repairs drop
@@ -42,22 +43,33 @@
 //! random-mutation baseline ([`random_search`]) in place of the genetic
 //! search, the default `ga`. `--semantic rejected` counts the
 //! model-counting similarity over the negations ([`Side::Rejected`]), in
-//! place of the default `accepted`. The default `--weakening demote` scores
-//! status 0 for a candidate that holds but that φ is not proved to imply
-//! ([`drop_valid`](gawain::search::drop_valid)); `ignore` keeps its status.
+//! place of the default `accepted`.
 //! `--crossover-rate` and
 //! `--monotone-share`, each in [0, 1], set [`Params::crossover_rate`] and
 //! [`Params::p_monotone`] for the rate sweep (defaults 0.1 and 0.25).
 //! `--monotone-direction weaken` makes every monotone rewrite weaken
-//! ([`Params::weaken_only`]) in place of the default `both`. `--output any`
-//! lets the gate report candidates that φ does not imply too
-//! ([`Report::Any`]), in place of the default `weakenings`. The JSON line holds the instance class, the repairs with
-//! their simplified forms, similarities and whether each is a weakening,
-//! the pairs the gate's maximality step asked, the search that ran, the candidates it bred and
+//! ([`Steering::Weaken`]) and `gated` picks the direction from the parent's
+//! status ([`Steering::Gated`]), in place of the default `both`. `--rules ordered`
+//! adds the order-guided monotone rules ([`RuleSet::Ordered`]) to the
+//! default `peredur` set. `--demotion on` moves a strictly implied holder
+//! one front down at selection ([`Params::demotion`]), and `--climb on`
+//! climbs each repair through proved strengthenings before the gate's last
+//! maximality step ([`gate_climbed`]); both are off by default.
+//! `explicit` puts a localisation abstraction in front of the structure
+//! ([`Abstraction`]), which keeps every verdict and adds its counts to the
+//! JSON line; `--abstraction off` leaves it out, and the flag is for
+//! `explicit` only. `--log-queries PATH` writes each formula
+//! that reaches the back end to PATH, one per line, for
+//! `examples/abstraction_replay.rs`. The JSON line holds the instance class, the repairs with
+//! their simplified forms, similarities, whether Spot proves each a
+//! weakening, and its `kept` and `share` ([`Counter::drifts`]; `null`
+//! where a count failed), the pairs the gate's maximality step asked, the
+//! search that ran, the candidates it bred and
 //! scored, and the counters of the oracle, the counter and the
 //! grader. It is read by `bench/graded_stats.py`.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -67,17 +79,21 @@ use gawain::count::{Counter, Side};
 use gawain::instance::{classify, initial, Instance};
 use gawain::ltl::{BinaryOp, Formula};
 use gawain::mcc::{properties, Net};
+use gawain::oracle::abstraction::Abstraction;
 use gawain::oracle::explicit::Explicit;
 use gawain::oracle::nuxmv::{exclusive_groups, Nuxmv};
 use gawain::oracle::process::Limits;
 use gawain::oracle::spin::Spin;
 use gawain::oracle::tapaal::Tapaal;
 use gawain::oracle::traces::TraceSet;
-use gawain::oracle::{implications_each, Backend, Oracle, Words};
+use gawain::oracle::{implications_each, Backend, Lasso, Oracle, Semantics, Verdict, Words};
 use gawain::rers::Model;
-use gawain::search::{gate, invariant, random_search, search, Params, Report, Rng, Status};
+use gawain::search::{
+    gate, gate_climbed, invariant, random_search, search, ClimbCounts, Params, Rng, RuleSet,
+    Status, Steering,
+};
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--degenerate skip|search] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--weakening ignore|demote] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken] [--output weakenings|any]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--abstraction on|off] [--log-queries PATH]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -108,15 +124,17 @@ struct Args {
     status: Option<Status>,
     timeout: u64,
     memory_mb: u64,
-    search_degenerate: bool,
     initial: Initial,
     random: bool,
     side: Side,
-    output: Report,
     crossover_rate: f64,
     p_monotone: f64,
-    weaken_only: bool,
-    weakening: bool,
+    steering: Steering,
+    rules: RuleSet,
+    demotion: bool,
+    climb: bool,
+    abstraction: Option<bool>,
+    log_queries: Option<String>,
 }
 
 /// What `--initial` asks of the initial-state predicate.
@@ -135,7 +153,6 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         timeout: 120,
         memory_mb: 4096,
-        weakening: Params::new(0, 0).weakening,
         crossover_rate: Params::new(0, 0).crossover_rate,
         p_monotone: Params::new(0, 0).p_monotone,
         ..Args::default()
@@ -185,13 +202,6 @@ fn parse_args() -> Result<Args, String> {
             }
             "--timeout" => args.timeout = number()?,
             "--memory-mb" => args.memory_mb = number()?,
-            "--degenerate" => {
-                args.search_degenerate = match value.as_str() {
-                    "search" => true,
-                    "skip" => false,
-                    _ => return Err(format!("--degenerate {value}: skip or search")),
-                }
-            }
             "--initial" => {
                 args.initial = match value.as_str() {
                     "ignore" => Initial::Ignore,
@@ -210,10 +220,41 @@ fn parse_args() -> Result<Args, String> {
             "--crossover-rate" => args.crossover_rate = rate()?,
             "--monotone-share" => args.p_monotone = rate()?,
             "--monotone-direction" => {
-                args.weaken_only = match value.as_str() {
-                    "weaken" => true,
-                    "both" => false,
-                    _ => return Err(format!("--monotone-direction {value}: both or weaken")),
+                args.steering = match value.as_str() {
+                    "both" => Steering::Coin,
+                    "weaken" => Steering::Weaken,
+                    "gated" => Steering::Gated,
+                    _ => {
+                        return Err(format!(
+                            "--monotone-direction {value}: both, weaken or gated"
+                        ))
+                    }
+                }
+            }
+            "--abstraction" => {
+                args.abstraction = match value.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => return Err(format!("--abstraction {value}: on or off")),
+                }
+            }
+            "--log-queries" => args.log_queries = Some(value.clone()),
+            "--demotion" | "--climb" => {
+                let on = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("{flag} {value}: off or on")),
+                };
+                match flag.as_str() {
+                    "--demotion" => args.demotion = on,
+                    _ => args.climb = on,
+                }
+            }
+            "--rules" => {
+                args.rules = match value.as_str() {
+                    "peredur" => RuleSet::Peredur,
+                    "ordered" => RuleSet::Ordered,
+                    _ => return Err(format!("--rules {value}: peredur or ordered")),
                 }
             }
             "--semantic" => {
@@ -223,25 +264,17 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err(format!("--semantic {value}: accepted or rejected")),
                 }
             }
-            "--output" => {
-                args.output = match value.as_str() {
-                    "weakenings" => Report::Weakenings,
-                    "any" => Report::Any,
-                    _ => return Err(format!("--output {value}: weakenings or any")),
-                }
-            }
-            "--weakening" => {
-                args.weakening = match value.as_str() {
-                    "demote" => true,
-                    "ignore" => false,
-                    _ => return Err(format!("--weakening {value}: ignore or demote")),
-                }
-            }
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
     if args.model.is_empty() || args.population == 0 || args.status.is_none() {
         return Err("--model, --population and --status are required".into());
+    }
+    if args.abstraction.is_some() && args.backend != "explicit" {
+        return Err(format!(
+            "--abstraction needs --backend explicit, not {}",
+            args.backend
+        ));
     }
     Ok(args)
 }
@@ -270,7 +303,7 @@ fn run() -> Result<(), String> {
             let phi = need_phi()?;
             let groups = exclusive_groups(&read(&args.model)?);
             let backend = Nuxmv::new(&args.model, &args.atoms, limits);
-            search_on(&args, backend, phi, &args.atoms, groups, start)
+            search_on(&args, backend, phi, &args.atoms, groups, start, |_, _| {})
         }
         "explicit" => {
             let phi = need_phi()?;
@@ -278,13 +311,33 @@ fn run() -> Result<(), String> {
             let kripke = model.explore().map_err(|e| e.to_string())?;
             let atoms: Vec<String> = kripke.atoms().iter().map(|a| a.to_string()).collect();
             let groups = vec![kripke.atoms().to_vec()];
-            let backend = Explicit::new(kripke, limits);
-            search_on(&args, backend, phi, &atoms, groups, start)
+            if args.abstraction == Some(false) {
+                let backend = Explicit::new(kripke, limits);
+                return search_on(&args, backend, phi, &atoms, groups, start, |_, _| {});
+            }
+            let backend = Abstraction::new(model, kripke, limits);
+            search_on(
+                &args,
+                backend,
+                phi,
+                &atoms,
+                groups,
+                start,
+                report_abstraction,
+            )
         }
         "spin" => {
             let phi = need_phi()?;
             let backend = Spin::stepwise(&args.model, &args.atoms, limits)?;
-            search_on(&args, backend, phi, &args.atoms, Vec::new(), start)
+            search_on(
+                &args,
+                backend,
+                phi,
+                &args.atoms,
+                Vec::new(),
+                start,
+                |_, _| {},
+            )
         }
         "tapaal" => {
             let dir = PathBuf::from(&args.model);
@@ -299,20 +352,29 @@ fn run() -> Result<(), String> {
                 .ok_or(format!("{id}: not in {exam}.xml"))?;
             let atoms: Vec<String> = property.atoms.iter().map(|(a, _)| a.to_string()).collect();
             let backend = Tapaal::new(&pnml, net, property.atoms, limits);
-            search_on(&args, backend, property.formula, &atoms, Vec::new(), start)
+            search_on(
+                &args,
+                backend,
+                property.formula,
+                &atoms,
+                Vec::new(),
+                start,
+                |_, _| {},
+            )
         }
         "traces" => {
             let phi = need_phi()?;
             let set =
                 TraceSet::parse(&read(&args.model)?).map_err(|e| format!("{}: {e}", args.model))?;
             let atoms: Vec<String> = set.atoms().iter().map(|a| a.to_string()).collect();
-            search_on(&args, set, phi, &atoms, Vec::new(), start)
+            search_on(&args, set, phi, &atoms, Vec::new(), start, |_, _| {})
         }
         other => Err(format!("unknown back end {other}")),
     }
 }
 
-/// Classifies, searches, gates and prints the JSON line.
+/// Classifies, searches, gates and prints the JSON line, with the back
+/// end's own fields from `report`.
 fn search_on<B: Backend>(
     args: &Args,
     backend: B,
@@ -320,6 +382,7 @@ fn search_on<B: Backend>(
     atoms: &[String],
     groups: Vec<Vec<Arc<str>>>,
     start: Instant,
+    report: impl FnOnce(&B, &mut String),
 ) -> Result<(), String> {
     let used = phi.atoms();
     if let Some(missing) = used.iter().find(|a| !atoms.iter().any(|b| b == &***a)) {
@@ -336,6 +399,14 @@ fn search_on<B: Backend>(
         .collect();
     let invariant = invariant(&groups);
     let words = Words::sample(atoms.iter().map(String::as_str), args.seed);
+    let log = match &args.log_queries {
+        Some(path) => Some(std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?),
+        None => None,
+    };
+    let backend = Logged {
+        inner: backend,
+        log: log.map(std::io::BufWriter::new),
+    };
     // A back end that lists its runs is a trace set, which answers faster
     // than tiers 1 and 2, as in `weaken --traces`.
     let mut oracle = match backend.runs() {
@@ -387,13 +458,14 @@ fn search_on<B: Backend>(
     let mut grading = Default::default();
     let mut search_wall = 0.0;
     let mut gate_wall = 0.0;
-    if class.starts_with("proper") || (args.search_degenerate && class == "degenerate") {
+    if class != "satisfied" {
         let params = Params {
             status: args.status.unwrap_or_default(),
-            weakening: args.weakening,
             crossover_rate: args.crossover_rate,
             p_monotone: args.p_monotone,
-            weaken_only: args.weaken_only,
+            steering: args.steering,
+            rules: args.rules,
+            demotion: args.demotion,
             ..Params::new(args.generations, args.population)
         };
         let mut rng = Rng::new(args.seed);
@@ -414,6 +486,12 @@ fn search_on<B: Backend>(
         grading = counts;
         field(&mut out, "bred", &budget.bred.to_string());
         field(&mut out, "scored", &budget.scored.to_string());
+        field(&mut out, "demoted", &budget.demotion.demoted.to_string());
+        field(
+            &mut out,
+            "demotion_pairs",
+            &budget.demotion.pairs.to_string(),
+        );
         let k = counter.counts();
         field(
             &mut out,
@@ -435,16 +513,32 @@ fn search_on<B: Backend>(
         let holding = population.iter().filter(|s| s.holds()).count();
         field(&mut out, "holding", &holding.to_string());
         let gated = Instant::now();
-        let outcome = gate(
-            &phi,
-            &population,
-            &invariant,
-            &mut oracle,
-            GATE_LIMITS,
-            SEARCH_LIMITS,
-            args.output,
-        );
+        let (outcome, climbed) = if args.climb {
+            gate_climbed(
+                &phi,
+                &population,
+                &invariant,
+                &mut oracle,
+                &mut counter,
+                args.rules,
+                GATE_LIMITS,
+                SEARCH_LIMITS,
+            )
+        } else {
+            let outcome = gate(
+                &phi,
+                &population,
+                &invariant,
+                &mut oracle,
+                GATE_LIMITS,
+                SEARCH_LIMITS,
+            );
+            (outcome, ClimbCounts::default())
+        };
         gate_wall = gated.elapsed().as_secs_f64();
+        field(&mut out, "climb_steps", &climbed.steps.to_string());
+        field(&mut out, "climb_checked", &climbed.checked.to_string());
+        field(&mut out, "climb_pairs", &climbed.pairs.to_string());
         // Whether I ∧ Init implies each repair, in one batch.
         let flags: Vec<Option<bool>> = match &trivial_at_start {
             Some(both) => {
@@ -455,19 +549,26 @@ fn search_on<B: Backend>(
             }
             None => vec![None; outcome.repairs.len()],
         };
-        for (i, (repair, flag)) in outcome.repairs.iter().zip(flags).enumerate() {
+        let formulas: Vec<Formula> = outcome.repairs.iter().map(|r| r.formula.clone()).collect();
+        let drifts = counter.drifts(&formulas);
+        let number = |x: Option<f64>| x.map_or("null".to_string(), |x| format!("{x:.6e}"));
+        for (i, ((repair, flag), drift)) in
+            outcome.repairs.iter().zip(flags).zip(drifts).enumerate()
+        {
             if i > 0 {
                 repairs.push(',');
             }
             let _ = write!(
                 repairs,
-                "{{\"formula\":{},\"simplified\":{},\"similarity\":{:.6},\"semantic\":{:.6},\"vacuous\":{},\"weakening\":{}",
+                "{{\"formula\":{},\"simplified\":{},\"similarity\":{:.6},\"semantic\":{:.6},\"vacuous\":{},\"weakening\":{},\"kept\":{},\"share\":{}",
                 json(&repair.formula.to_string()),
                 json(&repair.simplified),
                 repair.similarity,
                 repair.semantic,
                 repair.vacuity.subformulae.len(),
-                repair.weakening
+                repair.weakening,
+                number(drift.map(|d| d.kept)),
+                number(drift.map(|d| d.share)),
             );
             if let Some(flag) = flag {
                 let _ = write!(repairs, ",\"initial_trivial\":{flag}");
@@ -500,6 +601,14 @@ fn search_on<B: Backend>(
     ] {
         field(&mut out, name, &value.to_string());
     }
+    for (name, time) in [
+        ("backend_time", c.backend_time),
+        ("spot_time", c.spot_time),
+        ("lasso_time", c.lasso_time),
+    ] {
+        field(&mut out, name, &format!("{:.3}", time.as_secs_f64()));
+    }
+    report(&oracle.backend().inner, &mut out);
     field(
         &mut out,
         "grade_time",
@@ -516,6 +625,51 @@ fn search_on<B: Backend>(
     out.push('}');
     println!("{out}");
     Ok(())
+}
+
+/// A back end that writes each formula it is asked to `log`, one per line,
+/// before it asks `inner`.
+struct Logged<B> {
+    inner: B,
+    log: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+impl<B: Backend> Backend for Logged<B> {
+    fn check(&mut self, formula: &Formula) -> Verdict {
+        if let Some(log) = &mut self.log {
+            // A log that cannot be written stops the run, so no replay
+            // reads a short log as a whole one.
+            writeln!(log, "{formula}")
+                .and_then(|()| log.flush())
+                .expect("the query log");
+        }
+        self.inner.check(formula)
+    }
+
+    fn semantics(&self) -> Semantics {
+        self.inner.semantics()
+    }
+
+    fn runs(&self) -> Option<&[Lasso]> {
+        self.inner.runs()
+    }
+}
+
+/// The abstraction's counts, as JSON fields.
+fn report_abstraction(backend: &Abstraction, out: &mut String) {
+    let n = backend.counts();
+    for (name, value) in [
+        ("abstract_proofs", n.abstract_proofs),
+        ("abstract_checks", n.abstract_checks),
+        ("abstractions", n.abstractions),
+        ("kept_components", n.kept_components as u64),
+        ("components", backend.components() as u64),
+        ("abstract_states", n.abstract_states as u64),
+    ] {
+        field(out, name, &value.to_string());
+    }
+    let time = n.abstract_time.as_secs_f64();
+    field(out, "abstract_time", &format!("{time:.3}"));
 }
 
 /// Appends `"name":value,` to a JSON object under construction.

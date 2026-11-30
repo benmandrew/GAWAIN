@@ -8,7 +8,7 @@
 //! `DIR` is an unpacked instance archive with `model.pnml` and the
 //! `LTLCardinality.xml` and `LTLFireability.xml` files; each `ID` is a full
 //! property id such as `Model-PT-01-LTLFireability-03`. For each formula φ
-//! the back end checks φ and then ¬φ, the degeneracy filter of `PLAN.md`.
+//! the back end checks φ and then ¬φ, the degeneracy filter of `docs/dev/search.md`.
 //! One CSV row per formula goes to standard output, with the verdicts as
 //! `TRUE`, `FALSE` or `UNKNOWN`, the wall time of each check, the lasso's
 //! prefix and cycle lengths for φ, and the reason for an unknown verdict.

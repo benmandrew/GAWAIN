@@ -1,6 +1,13 @@
 # GAWAIN
 
-GAWAIN (Genetic Algorithm for Weakening Against Implementations under NSGA-II) weakens a specification against a model by genetic search, in Rust. The goal, benchmarks, decisions and task list are in `PLAN.md`. The oracle design is in `docs/dev/oracle-performance.md`, the search loop and output gate in `docs/dev/search.md`, and the evaluation plan in `docs/dev/evaluation.md`.
+GAWAIN (Genetic Algorithm for Weakening Against Implementations under NSGA-II) weakens a specification against a model by genetic search, in Rust. `PLAN.md` holds the goal and the open tasks only. The oracle design is in `docs/dev/oracle-performance.md`, the search loop and output gate in `docs/dev/search.md`, the evaluation and its results in `docs/dev/evaluation.md`, the benchmark sources in `bench/notes/sources.md`, and the Lean proofs of the operator orders and rule soundness in `proofs/README.md`.
+
+## Decisions
+
+- PEREDUR's core (formulas, operators, model-counting similarity, NSGA-II) is rewritten in Rust here, never linked.
+- Every back end (nuXmv, SPIN, the explicit Kripke product, TAPAAL, trace sets) sits behind one `Backend` interface, under the tiered cache of `docs/dev/oracle.md`. The search is feasible only with that cache.
+- A repair is any φ' with M ⊨ φ', non-trivial on M (not valid modulo I, not true at the initial state alone) and close to φ; φ ⇒ φ' is not required. The output gate keeps one maximal set over all repairs and flags each that Spot proves a weakening. Weakening mode, which enforced φ ⇒ φ' and demoted other holders, was removed on 2026-11-30, and every earlier result in `docs/dev/` was measured in it ("Repair mode" in `docs/dev/search.md`).
+- When a task finishes, move its result into the matching note in `docs/dev/` or `bench/notes/` and delete it from `PLAN.md`.
 
 ## Rust code standards
 

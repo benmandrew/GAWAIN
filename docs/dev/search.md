@@ -1,10 +1,12 @@
-# The weakening search
+# The repair search
 
-`src/search/` breeds candidate weakenings φ' of one LTL property φ that the model M violates, scores them with the tiered oracle, and selects under NSGA-II. An output gate then keeps only the candidates proved to be weakenings that hold on M and that no other survivor beats. The `weaken` binary (`src/main.rs`) runs it over the nuXmv back end. This file records the loop, the objectives, the gate, and which parts of PEREDUR (`~/projects/peredur`) were left out and why.
+`src/search/` breeds candidate repairs φ' of one LTL property φ that the model M violates, scores them with the tiered oracle, and selects under NSGA-II. A *repair* is any φ' with M ⊨ φ' that is not trivial on M (not valid modulo the encoding invariant I, and not true at the initial state alone) and that is close to φ. φ ⇒ φ' is not required ("Repair mode"). An output gate keeps the candidates that hold on M, are not trivial, and that no other survivor beats, and flags each one that Spot proves a weakening. The `weaken` binary (`src/main.rs`) runs it over the nuXmv back end. This file records the loop, the objectives, the gate, and which parts of PEREDUR (`~/projects/peredur`) were left out and why.
+
+Until 2026-11-30 the problem required φ ⇒ φ', the gate reported only proved weakenings, and from 2026-11-03 the search demoted holders that φ did not imply ("Keeping the search on weakenings"). Every measurement in `docs/dev/` before that date was taken in this *weakening mode*, unless it names repair mode.
 
 ## The degeneracy filter
 
-An instance (M, φ) is worth weakening only when M ⊭ φ and M ⊭ ¬φ. If M ⊨ φ, there is nothing to weaken. If M ⊨ ¬φ, φ fails on every run of M, so on M the weakening ¬φ ∨ χ is equivalent to χ, and every repair that holds is some truth of M to which φ contributes nothing (see "Evaluation without a ground truth" in `PLAN.md`). `instance::classify` asks the search's own oracle about φ and then ¬φ, and returns `Proper`, `Satisfied` or `Degenerate`. Both verdicts are memoised, and each refuting lasso goes into the lasso tier, so the search starts with them. ¬φ is not asked when M ⊨ φ.
+An instance (M, φ) needs a repair only when M ⊭ φ. Under weakening mode it was worth weakening only when M ⊭ ¬φ too: if M ⊨ ¬φ, φ fails on every run of M, so on M the weakening ¬φ ∨ χ is equivalent to χ, and every weakening that holds is some truth of M to which φ contributes nothing. A repair need not weaken φ, so a *degenerate* instance (M ⊨ ¬φ) is now searched as well; `search_bench` records its class as `degenerate`, and `weaken` prints `instance: degenerate`. The rest of this section describes the filter as it ran in weakening mode. `instance::classify` asks the search's own oracle about φ and then ¬φ, and returns `Proper`, `Satisfied` or `Degenerate`. Both verdicts are memoised, and each refuting lasso goes into the lasso tier, so the search starts with them. ¬φ is not asked when M ⊨ φ.
 
 The `weaken` binary runs `classify` before the search. It prints one line to stderr and exits with status 1 for `Satisfied` and 3 for `Degenerate`, without searching; status 2 stays the usage error. A check with no verdict (a timeout or a tool error) does not drop the instance. The binary prints a warning naming the formula and the reason, and searches anyway, because an `Unknown` proves neither case and a filter that dropped it would make the benchmark set depend on machine load. Earlier versions exited with status 2 when φ's own verdict was unknown. A proper instance prints `instance: proper time=…`, the wall time of the two checks. The bench scripts `bench/rers_filter.py` and `bench/lmcs_check.py` run the same two checks in Python, with SPIN and nuXmv directly; a Rust benchmark loader should call `classify`.
 
@@ -74,7 +76,7 @@ The defaults stay at 0.1 and 0.25 for now, because the headline evaluation in `e
 
 - **Status.** 1 if the oracle answers `Holds`, 0 if it answers `Fails` or `Unknown`. The oracle memoises `Unknown` like any verdict, so a candidate that timed out costs the timeout once per run. A graded alternative was measured and not adopted; see "Graded status" below.
 - **Syntactic similarity** to φ (`Formula::syntactic_similarity`).
-- **Model-counting similarity** to φ (`count::Counter`, next section), the measure of strength that PLAN.md ranks repairs by. A candidate whose counts fail scores 0, the worst value.
+- **Model-counting similarity** to φ (`count::Counter`, next section), the measure of strength that ranks repairs ("Ranking without a ground truth" in `docs/dev/evaluation.md`). A candidate whose counts fail scores 0, the worst value.
 
 The NSGA-II functions take objective vectors of any width, so nothing else changed. No trait was introduced for the objectives, because each has one implementation. The `weaken` binary prints both similarities on each repair line, with the rejection strength after them, as `repair<TAB>syntactic<TAB>semantic<TAB>rejection<TAB>vacuity<TAB>formula`. The rejection strength is a reporting score only, counted once per repair after the gate.
 
@@ -322,18 +324,40 @@ AutoFlight's wall time halved, and the search still waits on the counter for 82%
 
 Three ideas were measured and left out. A cache keyed on the whole automaton would have saved 0.27 s of 55.7 s on a partial AutoFlight replay, as "Interned rows" found on abp4. Pruning the states that reach no accepting cycle saves nothing, since in every profiled count over 1 s every state was live, and `letters()` already drops edges into dead states. Blocks of 16 or 32 rows were slower than 8, as above.
 
-What remains is the steps of relations and the closures, in about equal parts, on monoids of up to 2,233,707 relations in the corpus. A smaller monoid needs a smaller automaton or fewer letters, which is a change to the count rather than to its implementation.
+What remains is the steps of relations and the closures, in about equal parts, on monoids of up to 2,233,707 relations in the corpus. "Rows cut to accepting components" below makes the monoid smaller for the same automaton and letters.
+
+### Rows cut to accepting components
+
+Plane 1 + i of row p of a relation holds the states that a run from p reaches while it sees acceptance set i. Most of those bits never decide a count. A relation's accepting states come from cycles in its graph, a cycle of the graph is a cycle of runs on the automaton, and such a cycle stays inside one strongly connected component. Only edges inside an *accepting component*, an SCC whose internal edges carry every set, can therefore make a cycle accept. Two relations that differ only in marks outside those components give the same counts, but the monoid interns them apart.
+
+The cut keeps, in planes 1 + i of row p, only the states of p's accepting component, and a row whose state is in no accepting component keeps no marks. Each row carries the component as one extra word, so rows of different components are interned apart. The cut is a homomorphism. A run from p that sees set i and ends in p's component passed only through that component, so the cut row of v·a follows from the cut row of v and a, and the monoid of cut rows is the image of the old one. `MONOID_BYTES` keeps its formula and leaves the tag word out of it. A unit test compares the counts with and without the cut on 400 random automata of 1 to 8 states, with two acceptance sets marked at random on edges and states, and fails if the cut is replaced by one that drops every mark.
+
+The corpus here is one dump per instance of the abstraction campaign: seed 1 of each of its 66 RERS 2016 and 2018 searches, replayed by `count_bench` with `ltl2tgba -D`. Both builds ran on av3, the two builds of each dump at the same time and three dumps at once, at a load average of 7 to 8 on 32 cores. In process excludes `ltl2tgba`.
+
+| Dump | Before: count time | Before: in process | After: count time | After: in process | Failed counts |
+|---|---|---|---|---|---|
+| RERS 2018 101 p13 | 182.2 s | 129.2 s | 151.7 s | 101.6 s | 20 → 13 |
+| RERS 2016 104 p16 | 48.4 s | 42.7 s | 27.1 s | 17.5 s | 0 → 0 |
+| RERS 2016 104 p12 | 13.2 s | 9.5 s | 13.4 s | 9.7 s | 2 → 0 |
+| RERS 2016 106 p16 | 10.1 s | 7.0 s | 7.5 s | 4.3 s | 0 → 0 |
+| RERS 2016 104 p15 | 10.7 s | 6.8 s | 6.1 s | 2.3 s | 0 → 0 |
+| RERS 2018 101 p7 | 8.2 s | 5.4 s | 3.3 s | 0.5 s | 0 → 0 |
+| All 66 dumps | 366.6 s | 216.8 s | 296.4 s | 145.3 s | 22 → 13 |
+
+The time in process fell by a third over the corpus, and on 51 of the 66 dumps. RERS 2018 101 p7 fell 11×, and the relations of its monoids, summed over its counts, from 2,170,296 to 109,657. RERS 2016 104 p16 fell from 6.44 to 1.73 million relations. Every count that finished in both builds agreed to a relative 8.3 × 10⁻¹⁵. Nine counts that passed a bound before now finish, and no count fails that finished before, so a seeded search that met one of those nine takes a different path after the change. The rest of RERS 2018 101 p13 is its 13 failed counts and the monoids just under the bounds, which the cut shrinks less.
+
+**Other translations.** The count depends only on the language, so any `ltl2tgba` option that keeps it gives the same count, and the same 66 dumps ran under six option sets before the cut (av3, one dump at a time). Every count agreed to a relative 3.5 × 10⁻¹⁰. The totals of count time were 309 s for `-D`, 307 s for `-D -S`, 355 s for the default options, 596 s for `--medium`, 828 s for `-D --low` and 3,715 s for `--low --any`. `--medium` translated in 84 s against 130 s for `-D` and was faster on 62 of the 66 dumps, by about 30% without RERS 2018 101 p13, but took 3 to 5 times as long on that dump, whose counts that fail in both arms take longer to fail. In a later replay of the six heaviest dumps with the cut, that dump took 451 s in process under `--medium` against 88 s under `-D`. The same states and letters can give monoids up to 60 times apart under two translations, so the state count of an automaton does not predict its cost, and `-D` stays.
 
 ## The output gate
 
 The gate (`search::gate`) runs once, on the final population.
 
 1. Keep the distinct candidates with status 1.
-2. In one `ltlfilt` batch, ask for each candidate whether φ implies it and whether the encoding invariant I implies it (see below). Keep the ones proved implied by φ and not proved implied by I. A failed batch is retried one pair per exec, so a pair Spot cannot decide drops only its own candidate.
-3. In a second batch, ask every ordered pair of survivors whether one implies the other. Drop a candidate that a strictly stronger survivor implies. Of two equivalent survivors, keep the one more similar to φ, then the smaller in formula order. A pair Spot cannot decide, even alone, proves no implication, so neither of its candidates drops on its account.
+2. In one `ltlfilt` batch, ask for each candidate whether φ implies it and whether the encoding invariant I implies it (see below). Keep the ones not proved implied by I, and flag each one proved implied by φ as a weakening (`Repair::weakening`, `"weakening"` in `search_bench`'s JSON). A failed batch is retried one pair per exec, so a pair Spot cannot decide drops only its own candidate.
+3. Keep the maximal survivors, in one set over weakenings and the rest alike ("Incremental maximality"). Drop a candidate that a strictly stronger survivor implies. Of two equivalent survivors, keep the one more similar to φ, then the smaller in formula order. A pair Spot cannot decide, even alone, proves no implication, so neither of its candidates drops on its account.
 4. Flag where each surviving repair is vacuous on M (see below). This step asks the oracle, not Spot, and never drops a repair.
 
-So every reported repair φ' has M ⊨ φ' proved by the oracle and φ ⇒ φ' proved by Spot. Spot does not prove I ⇒ φ', and does not prove any other reported repair stronger than it.
+So every reported repair φ' has M ⊨ φ' proved by the oracle. Spot does not prove I ⇒ φ', and does not prove any other reported repair stronger than it, whether either is a weakening or not. `search_bench` also prints each repair's *kept* and *share* ("Drift").
 
 ### Simplified forms
 
@@ -554,7 +578,9 @@ Three seeds on one instance say nothing about which search is better. They show 
 
 ## Keeping the search on weakenings
 
-The gate reports only proved weakenings, but until this change the search scored status 1 for any candidate that held on M. A holder that φ does not imply can never be a repair, yet it kept its place in the population and bred. On seed 1 of the evaluation sets the funnel measured how much of the final population this wasted. On the model sets a median run ended with 23 holders, of which φ implied 2, and the gate kept 1. On the trace sets it ended with 16 holders, of which 11 were implied and non-trivial, and the gate kept 2.
+*Removed on 2026-11-30*, when repair mode became the problem definition: a holder now keeps status 1 whether φ implies it or not, and `--weakening` is gone from `search_bench`. The measurements under "Repair mode" and "Drift" motivated the removal, since most of the holders this filter demoted were near-weakenings that kept more of φ's rejections than the weakenings in the same run. The section records the filter as it ran.
+
+The gate reported only proved weakenings, but until this change the search scored status 1 for any candidate that held on M. A holder that φ does not imply can never be a repair, yet it kept its place in the population and bred. On seed 1 of the evaluation sets the funnel measured how much of the final population this wasted. On the model sets a median run ended with 23 holders, of which φ implied 2, and the gate kept 1. On the trace sets it ended with 16 holders, of which 11 were implied and non-trivial, and the gate kept 2.
 
 The *weakening filter* closes that gap inside the search. `drop_valid` already sends each generation's holders to `ltlfilt` to ask whether I implies them. With the filter on, the same exec also asks whether φ implies each holder, and a holder that φ is not proved to imply scores status 0. An unanswered pair demotes too, so the filter never promotes a candidate that the gate would reject. The candidate stays in the population with its similarities, so the search can still pass through it on the way to a weakening. The filter is the default: `search_bench --weakening demote`, and always on in `weaken`. `--weakening ignore` restores the old scoring, and every arm of `bench/graded_run.py` measured before the change passes it.
 
@@ -580,7 +606,11 @@ The filter costs one implication pair per holder per generation, in an exec the 
 
 ## Repair mode
 
-PEREDUR's repairs need not weaken the original specification, while the problem in `PLAN.md` asks for φ ⇒ φ'. *Repair mode* lets the gate report both: `search_bench --output any` (`Report::Any`) keeps any holder that is not valid modulo the invariant, and marks each repair with `"weakening"`, whether φ ⇒ φ' is proved. The default, `--output weakenings`, is unchanged. Maximality runs within the weakenings and within the rest separately. A holder that φ does not imply can imply a true weakening, and one shared maximal set would then drop that weakening from the output. The arm `repair` in `bench/graded_run.py` pairs repair mode with `--weakening ignore`, so that such holders keep status 1 in the search and reach the gate.
+PEREDUR's repairs need not weaken the original specification. Since 2026-11-30 repair mode is GAWAIN's only mode and its problem definition: a repair is any φ' with M ⊨ φ', non-trivial on M (not valid modulo I, and not implied by I ∧ Init under the default `--initial filter`), and close to φ. The gate keeps any holder that is not valid modulo the invariant and marks each repair with `"weakening"`, whether Spot proves φ ⇒ φ'. The flag is kept because the evaluation compares the weakening subset with CEGIW, whose repairs are weakenings, and with the RERS `precedes` targets. Every holder keeps status 1 in the search, and `Steering::Gated` strengthens every parent that holds and weakens every other.
+
+Maximality runs over one set. The first version of repair mode, behind `--output any`, kept a separate maximal set for the weakenings, so that a holder φ does not imply could not drop a true weakening from the output. It no longer does: no reported repair is implied by another reported repair, whatever its class, because a reported repair that another one implies is redundant to the user whether or not it weakens φ. A weakening that a non-weakening implies is now dropped, and the weakening subset of a run's repairs is the set of weakenings among the maximal repairs, not the maximal weakenings.
+
+The measurements below ran the first version, with `--output any --weakening ignore` (the arm `repair` in `bench/graded_run.py`) and two maximal sets.
 
 On seed 1 of the evaluation sets (`repair-mode` at `a3ea492`, local machine), the gate saw a median of 23 holders on the 99 model runs and 16 on the 125 trace runs. The model runs reported 138 weakenings and 629 other repairs, a median of 1 and 6 per run. The trace runs reported 291 and 296, a median of 2 and 1. What the non-weakenings say about φ has not been measured. The rejection strength and the CEGIW comparison assume weakenings, and a drift measure would be needed first.
 
@@ -610,7 +640,7 @@ So repair mode mostly finds properties close to φ that the weakening problem ex
 
 ## Incremental maximality
 
-The maximality step first asked Spot about every ordered pair of survivors, n(n − 1) pairs in one `ltlfilt` exec. Repair mode sends far more survivors to it, so the step now grows the maximal set incrementally (`search::maximal`). Each candidate is compared with the current maximal set only, and a candidate that a member implies never meets the rest. With exact verdicts the result is the same.
+The maximality step first asked Spot about every ordered pair of survivors, n(n − 1) pairs in one `ltlfilt` exec. Repair mode sends far more survivors to it, so the step now grows the maximal set incrementally (`search::maximal_set`). It runs once, over every survivor ("Repair mode"); the measurements below ran it within each class. Each candidate is compared with the current maximal set only, and a candidate that a member implies never meets the rest. With exact verdicts the result is the same.
 
 The first incremental version made one exec per survivor. On the repair-mode runs above, against every pair (the same seeds and populations, so only the gate differs):
 
@@ -625,6 +655,12 @@ The first incremental version made one exec per survivor. On the repair-mode run
 Neither won outright. LTL pairs are cheap, so on the models the extra execs cost more than the pairs saved, and only 1 of 99 runs was faster. A few `ltlf-learning` runs had LTLf pairs that took seconds each, and there skipping pairs halved the slowest gates. The two agreed on 98 of 99 model runs and 122 of 125 trace runs. The three trace runs that differ had Spot batches fail in the gate, so undecided pairs led to different picks. The model run that differs, BEEM lamport 6-4, reported no gate errors, and the cause was not found.
 
 The version kept takes `MAXIMAL_BATCH` = 8 survivors per exec. Each batch is compared with the maximal set in both directions and with itself, and then joins in order. That cuts the execs by about 8 and still skips the pairs among candidates that have dropped. It has not been measured against the other two.
+
+## The output climb
+
+`search::gate_climbed` (`--climb on`, off by default) climbs each maximal repair r through one-step strengthenings before the gate's last maximality step. "Output climb" in `docs/dev/order-search.md` describes the candidates, the order and the costs. A candidate c, which implies r by the rule's soundness, is a step when M ⊨ c, Spot proves (φ ∧ r) ⇒ c, and Spot does not prove r ⇒ c. The candidates are tried most similar to φ first, the first to pass becomes r, and a climb takes at most 32 steps.
+
+The rule replaced φ ⇒ c on 2026-11-30. Under weakening mode every repair was a weakening, and φ ⇒ c kept the climb inside the weakenings. A repair that φ does not imply has no strengthening that φ implies, since c ⇒ r, so the old rule could never move it. The new rule asks that the step remove only behaviours φ also forbids. With c ⇒ r and (φ ∧ r) ⇒ c, φ ∧ c ≡ φ ∧ r, so φ & ¬c and φ & ¬r have the same count and the share is unchanged, and ¬φ & ¬c contains ¬φ & ¬r, so kept cannot fall ("Drift"). For a weakening r, φ ∧ r ≡ φ, so the rule reduces exactly to the old one. It has no tuning parameter, and it costs one Spot implication per candidate that holds, as before. `proofs/Gawain/Gating.lean` proves the equivalence and that a climbed c that M satisfies is a repair.
 
 ## Left out of PEREDUR
 
