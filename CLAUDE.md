@@ -6,7 +6,7 @@ GAWAIN (Genetic Algorithm for Weakening Against Implementations under NSGA-II) w
 
 - PEREDUR's core (formulas, operators, model-counting similarity, NSGA-II) is rewritten in Rust here, never linked.
 - Every back end (nuXmv, SPIN, the explicit Kripke product, TAPAAL, trace sets) sits behind one `Backend` interface, under the tiered cache of `docs/dev/oracle.md`. The search is feasible only with that cache.
-- The output gate enforces φ ⇒ φ', so every reported repair is a weakening. Since 2026-11-03 the search also scores status 0 for a holder that φ is not proved to imply ("Keeping the search on weakenings" in `docs/dev/search.md`).
+- A repair is any φ' with M ⊨ φ', non-trivial on M (not valid modulo I, not true at the initial state alone) and close to φ; φ ⇒ φ' is not required. The output gate keeps one maximal set over all repairs and flags each that Spot proves a weakening. Weakening mode, which enforced φ ⇒ φ' and demoted other holders, was removed on 2026-11-30, and every earlier result in `docs/dev/` was measured in it ("Repair mode" in `docs/dev/search.md`).
 - When a task finishes, move its result into the matching note in `docs/dev/` or `bench/notes/` and delete it from `PLAN.md`.
 
 ## Rust code standards

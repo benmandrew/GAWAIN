@@ -305,6 +305,52 @@ impl Counter {
         scores
     }
 
+    /// How each candidate departs from φ, an evaluation score that the
+    /// search does not use ("Drift" in `docs/dev/search.md`): the counts
+    /// of `¬φ & ¬φ'` against ¬φ and of `φ & ¬φ'` against φ, over the
+    /// universe of φ and the candidate. A weakening keeps exactly what its
+    /// [`Counter::rejections`] says and has drift 0. A candidate whose
+    /// counts fail gets `None`. The counts share the cache of
+    /// [`Counter::similarities`].
+    pub fn drifts(&mut self, candidates: &[Formula]) -> Vec<Option<Drift>> {
+        let start = Instant::now();
+        let not = |f: &Formula| Formula::unary(UnaryOp::Not, f.clone());
+        let and = |a: Formula, b: Formula| Formula::binary(BinaryOp::And, a, b).canonical();
+        let entries: Vec<[(Formula, usize); 4]> = candidates
+            .iter()
+            .map(|candidate| {
+                let universe = self.universe(candidate);
+                [
+                    not(&self.phi).canonical(),
+                    and(not(&self.phi), not(candidate)),
+                    self.phi.clone(),
+                    and(self.phi.clone(), not(candidate)),
+                ]
+                .map(|f| (f, universe))
+            })
+            .collect();
+        let mut needed = Vec::new();
+        for entry in entries.iter().flatten() {
+            if !self.logs.contains_key(entry) && !needed.contains(entry) {
+                needed.push(entry.clone());
+            }
+        }
+        self.count_all(needed);
+        let drifts = entries
+            .iter()
+            .map(|entries| {
+                let [rejected, kept, accepted, lost] = entries.clone().map(|e| self.logs[&e]);
+                Some(Drift {
+                    kept: rejection_from_logs(rejected?, kept?),
+                    drift: drift_from_logs(accepted?, lost?),
+                    share: share_from_logs(accepted?, lost?),
+                })
+            })
+            .collect();
+        self.counts.time += start.elapsed();
+        drifts
+    }
+
     fn universe(&self, candidate: &Formula) -> usize {
         let mut atoms = candidate.atoms();
         atoms.extend(self.phi_atoms.iter().cloned());
@@ -752,6 +798,40 @@ pub fn rejection_from_logs(phi: f64, candidate: f64) -> f64 {
         return 0.0;
     }
     containment(candidate, phi)
+}
+
+/// How a candidate φ' departs from φ, from [`Counter::drifts`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drift {
+    /// The log share of φ's violating lassos that φ' still rejects, as
+    /// [`rejection_from_logs`] over `¬φ & ¬φ'`: the rejection strength, made
+    /// sound for a candidate that φ does not imply.
+    pub kept: f64,
+    /// The log share of φ's lassos that φ' newly rejects, `log count(φ &
+    /// ¬φ') / log count(φ)` clamped to [0, 1] ([`drift_from_logs`]).
+    pub drift: f64,
+    /// The plain share of the same, `count(φ & ¬φ') / count(φ)`.
+    pub share: f64,
+}
+
+/// The drift from the log2 counts of φ and `φ & ¬φ'` (`-inf` for 0): 0
+/// when φ' rejects none of φ's lassos, as for a weakening, and otherwise
+/// the log share, with a count of φ of at most 1 falling back to
+/// membership.
+pub fn drift_from_logs(phi: f64, lost: f64) -> f64 {
+    if lost == f64::NEG_INFINITY || phi == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    containment(lost, phi)
+}
+
+/// `count(φ & ¬φ') / count(φ)` from their log2 counts, 0 for an empty
+/// `φ & ¬φ'` or an empty φ.
+pub fn share_from_logs(phi: f64, lost: f64) -> f64 {
+    if lost == f64::NEG_INFINITY || phi == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    (lost - phi).exp2().min(1.0)
 }
 
 /// One term of PEREDUR's logarithmic metric, `log shared / log whole`
@@ -1913,6 +1993,18 @@ mod tests {
         assert_eq!(similarity_from_logs(10.0, 20.0, ninf), 0.0);
         // A count of 1 against a larger shared count is contained.
         assert_eq!(similarity_from_logs(0.0, 0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn drift_is_zero_without_lost_lassos_and_a_share_otherwise() {
+        let ninf = f64::NEG_INFINITY;
+        assert_eq!(drift_from_logs(10.0, ninf), 0.0);
+        assert_eq!(drift_from_logs(ninf, ninf), 0.0);
+        assert_eq!(drift_from_logs(10.0, 4.0), 0.4);
+        assert_eq!(drift_from_logs(10.0, 10.0), 1.0);
+        assert_eq!(share_from_logs(10.0, ninf), 0.0);
+        assert_eq!(share_from_logs(10.0, 9.0), 0.5);
+        assert_eq!(share_from_logs(10.0, 10.0), 1.0);
     }
 
     #[test]

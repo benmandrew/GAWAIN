@@ -1,4 +1,4 @@
-//! End-to-end tests of the degeneracy filter with nuXmv: `classify` on a
+//! End-to-end tests of the instance classes with nuXmv: `classify` on a
 //! small model, and the `weaken` binary's exit status, for a proper, a
 //! degenerate and an already-true property. Then the initial-state
 //! predicate on nuXmv, and the gate dropping a repair that it implies.
@@ -70,7 +70,11 @@ fn weaken_exits_by_instance_class() {
         return;
     }
     let model = write_model("instance-weaken.smv");
-    for (phi, code) in [(PROPER, 0), (SATISFIED, 1), (DEGENERATE, 3)] {
+    for (phi, code, class) in [
+        (PROPER, 0, Some("proper")),
+        (SATISFIED, 1, None),
+        (DEGENERATE, 0, Some("degenerate")),
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_weaken"))
             .arg("--model")
             .arg(&model)
@@ -85,11 +89,11 @@ fn weaken_exits_by_instance_class() {
             Some(code),
             "{phi}\n{stdout}\n{stderr}"
         );
-        if code == 3 {
-            assert!(stderr.contains("degenerate"), "{stderr}");
+        // Every instance but a satisfied one reaches the search.
+        match class {
+            Some(class) => assert!(stdout.contains(&format!("instance: {class}")), "{stdout}"),
+            None => assert!(!stdout.contains("instance:"), "{stdout}"),
         }
-        // Only a proper instance reaches the search.
-        assert_eq!(stdout.contains("instance: proper"), code == 0, "{stdout}");
     }
 }
 

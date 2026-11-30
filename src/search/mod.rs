@@ -1,6 +1,7 @@
-//! The weakening search: a genetic loop over single LTL formulas, scored by
+//! The repair search: a genetic loop over single LTL formulas, scored by
 //! the oracle and selected under NSGA-II, then an output gate that keeps
-//! only true, maximal weakenings of the input.
+//! only true, non-trivial, maximal repairs of the input, each flagged with
+//! whether it weakens the input.
 //!
 //! One generation breeds one offspring per population slot (crossover, then
 //! mutation, then `simplify`), filters them (repeats, bloat, validity),
@@ -26,7 +27,7 @@ pub mod nsga2;
 mod operators;
 mod rng;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -78,14 +79,11 @@ pub struct Params {
     /// moves one front down at selection ([`demotion`]). [`random_search`]
     /// has no selection during the run, so it ignores this.
     pub demotion: bool,
-    /// Whether a candidate that holds but that φ is not proved to imply
-    /// scores status 0, as one that fails ([`drop_valid`]).
-    pub weakening: bool,
 }
 
 impl Params {
     /// A run of `generations` rounds of `population`, with the default
-    /// status, PEREDUR's default rates and the weakening filter.
+    /// status and PEREDUR's default rates.
     pub fn new(generations: usize, population: usize) -> Self {
         Params {
             generations,
@@ -96,7 +94,6 @@ impl Params {
             steering: Steering::Coin,
             rules: RuleSet::Peredur,
             demotion: false,
-            weakening: true,
         }
     }
 }
@@ -111,11 +108,8 @@ pub enum Steering {
     /// Always [`Direction::Weaken`], the `weaken-walk` arm.
     Weaken,
     /// From the parent's status, as PEREDUR's `direction_gated`: a parent
-    /// that holds strengthens and any other weakens. A parent that holds
-    /// but that φ is not proved to imply scores status 0 under
-    /// [`Params::weakening`], so it weakens too, which keeps it true and
-    /// can make it a repair. An unknown verdict scores 0 as well, so its
-    /// parent weakens. A child that was crossed keeps the coin, since its
+    /// that holds strengthens and any other weakens. An unknown verdict
+    /// scores below 1, so its parent weakens. A child that was crossed keeps the coin, since its
     /// first parent's status says little about it.
     Gated,
 }
@@ -292,7 +286,6 @@ pub fn search<B: Backend>(
             population.extend(drop_valid(
                 scored,
                 invariant,
-                params.weakening.then_some(phi),
                 oracle.semantics(),
                 spot_limits,
             ));
@@ -352,13 +345,7 @@ pub fn random_search<B: Backend>(
             budget.bred += parents.len();
             budget.scored += offspring.len();
             let scored = score(offspring, phi, oracle, counting);
-            let kept = drop_valid(
-                scored,
-                invariant,
-                params.weakening.then_some(phi),
-                oracle.semantics(),
-                spot_limits,
-            );
+            let kept = drop_valid(scored, invariant, oracle.semantics(), spot_limits);
             archive.extend(
                 kept.into_iter()
                     .filter(|s| seen.insert(s.formula.canonical_shared(&mut memo))),
@@ -448,46 +435,27 @@ pub fn filter(offspring: Vec<Formula>, phi: &Formula) -> Vec<Formula> {
 /// large LTLf formulas validity is the expensive question, and this asks
 /// it of fewer formulas; see "Slow implication batches" in
 /// `docs/dev/trace-sets.md`.
-///
-/// With `weakens` = φ, the same exec also asks whether φ implies each
-/// candidate that holds, and one that φ is not proved to imply scores
-/// status 0, as a candidate that fails on M does. The gate reports only
-/// proved weakenings, so such a candidate can never be a repair, but it
-/// still breeds. Here an unanswered pair demotes its candidate, as an
-/// unknown model-checking verdict scores below 1.
 pub fn drop_valid(
     scored: Vec<Scored>,
     invariant: &Formula,
-    weakens: Option<&Formula>,
     semantics: Semantics,
     limits: Limits,
 ) -> Vec<Scored> {
     let holding: Vec<usize> = (0..scored.len()).filter(|&i| scored[i].holds()).collect();
-    let width = 1 + usize::from(weakens.is_some());
     let pairs: Vec<(&Formula, &Formula)> = holding
         .iter()
-        .flat_map(|&i| {
-            let formula = &scored[i].formula;
-            std::iter::once((invariant, formula)).chain(weakens.map(|phi| (phi, formula)))
-        })
+        .map(|&i| (invariant, &scored[i].formula))
         .collect();
     let (proved, _) = implications_each(&pairs, semantics, limits);
     let mut valid = vec![false; scored.len()];
-    let mut weakening = vec![true; scored.len()];
-    for (&i, proved) in holding.iter().zip(proved.chunks(width)) {
-        valid[i] = proved[0];
-        weakening[i] = proved.get(1).copied().unwrap_or(true);
+    for (&i, proved) in holding.iter().zip(proved) {
+        valid[i] = proved;
     }
     scored
         .into_iter()
         .enumerate()
         .filter(|&(i, _)| !valid[i])
-        .map(|(i, mut s)| {
-            if !weakening[i] {
-                s.objectives[STATUS] = 0.0;
-            }
-            s
-        })
+        .map(|(_, s)| s)
         .collect()
 }
 
@@ -579,11 +547,14 @@ fn select_with(
         .collect()
 }
 
-/// A reported weakening.
+/// A reported repair.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repair {
-    /// φ', with M ⊨ φ' and φ ⇒ φ' both proved.
+    /// φ', with M ⊨ φ' proved.
     pub formula: Formula,
+    /// Whether Spot proves φ ⇒ φ', so that φ' is a weakening of φ. A flag
+    /// for the reader, never a reason to drop it.
+    pub weakening: bool,
     /// Its syntactic similarity to φ.
     pub similarity: f64,
     /// Its model-counting similarity to φ.
@@ -612,12 +583,14 @@ pub struct Vacuity {
 pub struct Gate {
     /// The maximal repairs, most similar to φ first.
     pub repairs: Vec<Repair>,
-    /// One reason per Spot batch that failed. A failed weakening batch drops
+    /// One reason per Spot batch that failed. A failed validity batch drops
     /// every candidate; a failed maximality batch drops none; a failed
     /// simplification batch leaves every repair unsimplified.
     pub errors: Vec<String>,
     /// What the vacuity flags cost.
     pub vacuity: VacuityCounts,
+    /// The implication pairs that the maximality step asked Spot about.
+    pub pruning_pairs: usize,
 }
 
 /// The cost of the gate's vacuity flags.
@@ -661,14 +634,67 @@ pub fn vacuity<B: Backend>(
     found
 }
 
+/// Survivors that [`maximal_set`] takes per batch. One `ltlfilt` exec per
+/// survivor cost more than the pairs it saved on the model sets, while
+/// every pair at once spent seconds on slow LTLf pairs ("Incremental
+/// maximality" in `docs/dev/search.md`).
+pub const MAXIMAL_BATCH: usize = 8;
+
+/// Which of `n` candidates are maximal: no other candidate implies it,
+/// except an equivalent one that comes later. `ask` decides a batch of
+/// pairs (i, j), "candidate i implies candidate j", and an undecided pair
+/// reads as not implied.
+///
+/// The set grows [`MAXIMAL_BATCH`] candidates at a time. Each batch is
+/// compared with the current maximal set in both directions and with
+/// itself, in one call of `ask`, so later batches skip the pairs among
+/// candidates that have dropped. The batch then joins in order: a
+/// candidate that a member implies drops, and otherwise it joins and
+/// evicts the members it implies. With exact verdicts the result equals
+/// the all-pairs one, since implication is transitive.
+pub fn maximal_set(n: usize, mut ask: impl FnMut(&[(usize, usize)]) -> Vec<bool>) -> Vec<bool> {
+    let mut members: Vec<usize> = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let batch: Vec<usize> = (start..n.min(start + MAXIMAL_BATCH)).collect();
+        start += batch.len();
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for &c in &batch {
+            pairs.extend(members.iter().flat_map(|&m| [(m, c), (c, m)]));
+            pairs.extend(batch.iter().filter(|&&d| d != c).map(|&d| (d, c)));
+        }
+        let proved = if pairs.is_empty() {
+            Vec::new()
+        } else {
+            ask(&pairs)
+        };
+        let implies: HashMap<(usize, usize), bool> = pairs.into_iter().zip(proved).collect();
+        let implies = |i: usize, j: usize| implies.get(&(i, j)).copied().unwrap_or(false);
+        for c in batch {
+            if members.iter().any(|&m| implies(m, c)) {
+                continue;
+            }
+            members.retain(|&m| !implies(c, m));
+            members.push(c);
+        }
+    }
+    let mut kept = vec![false; n];
+    for m in members {
+        kept[m] = true;
+    }
+    kept
+}
+
 /// The output gate. From `population`, keeps the distinct candidates that M
-/// satisfies, that `phi` implies and that Spot does not prove valid modulo
-/// the encoding `invariant` (one batch under `limits`; a candidate whose
-/// pair Spot cannot decide drops). Then it keeps only the maximal ones: a
-/// candidate implied by another survivor is dropped (one more batch, under
-/// `pruning`, since an undecided pair only keeps a candidate). Of two
-/// equivalent survivors the one more similar to φ stays, then the smaller
-/// in formula order. "Not proved" never counts as proved. Last, it flags
+/// satisfies and that Spot does not prove valid modulo the encoding
+/// `invariant` (one batch under `limits`; a candidate whose pair Spot
+/// cannot decide drops), and flags each that Spot proves `phi` implies
+/// ([`Repair::weakening`]). Then it keeps only the maximal ones, in one set
+/// over weakenings and the rest alike: a candidate implied by another
+/// survivor is dropped ([`maximal_set`], one batch per [`MAXIMAL_BATCH`]
+/// survivors under `pruning`, since an undecided pair only keeps a
+/// candidate). Of two equivalent survivors the one more similar to φ
+/// stays, then the smaller in formula order. "Not proved" never counts as proved. Last, it flags
 /// where each repair is [`vacuity`]-vacuous on M, through `oracle`, and
 /// gives each its [`simplified`] form, in one more batch under `limits`.
 /// Every implication is decided under the oracle's [`Semantics`].
@@ -682,14 +708,8 @@ pub fn gate<B: Backend>(
 ) -> Gate {
     let mut gate = Gate::default();
     let semantics = oracle.semantics();
-    gate.repairs = maximal(
-        phi,
-        population,
-        invariant,
-        semantics,
-        limits,
-        pruning,
-        &mut gate.errors,
+    gate.repairs = survivors(
+        phi, population, invariant, semantics, limits, pruning, &mut gate,
     );
     finish(&mut gate, oracle, limits);
     gate
@@ -720,10 +740,13 @@ const CLIMB_BATCH: usize = 8;
 /// maximality steps. Each maximal repair r climbs: every strengthening
 /// [`monotone_outcomes`] lists under `rules`, with each literal over φ's
 /// atoms as the added operand, that passes [`filter`] and has not been
-/// seen is a candidate. Of the candidates that `oracle` says hold, the
-/// ones Spot proves φ implies and does not prove r implies are the strict
-/// proved repairs one step up. The one most similar to φ (then the smaller
-/// in formula order) becomes r, until no step passes. The candidates are
+/// seen is a candidate. Each candidate c implies r by the rule's
+/// soundness. Of the candidates that `oracle` says hold, the ones for which
+/// Spot proves φ ∧ r ⇒ c and does not prove r ⇒ c are the strict repairs
+/// one step up: c drops only behaviours that φ forbids too, so φ ∧ c ≡
+/// φ ∧ r, and for a weakening r, where φ ∧ r ≡ φ, the test is φ ⇒ c
+/// ("The output climb" in `docs/dev/search.md`). The one most similar to
+/// φ (then the smaller in formula order) becomes r, until no step passes. The candidates are
 /// checked in that order and the step stops at the first to pass, so the
 /// ones after it are never checked. A strengthening of a
 /// repair is valid modulo `invariant` only if the repair is, so no
@@ -743,14 +766,8 @@ pub fn gate_climbed<B: Backend>(
 ) -> (Gate, ClimbCounts) {
     let mut gate = Gate::default();
     let semantics = oracle.semantics();
-    let repairs = maximal(
-        phi,
-        population,
-        invariant,
-        semantics,
-        limits,
-        pruning,
-        &mut gate.errors,
+    let repairs = survivors(
+        phi, population, invariant, semantics, limits, pruning, &mut gate,
     );
     let literals: Vec<Formula> = phi
         .atoms()
@@ -775,6 +792,7 @@ pub fn gate_climbed<B: Backend>(
     for repair in &repairs {
         let mut current = repair.formula.clone();
         for _ in 0..MAX_CLIMB_STEPS {
+            let both = Formula::binary(BinaryOp::And, phi.clone(), current.clone());
             let mut memo = CanonicalMemo::default();
             let outcomes: Vec<Formula> = literals
                 .iter()
@@ -802,7 +820,7 @@ pub fn gate_climbed<B: Backend>(
                 }
                 let pairs: Vec<(&Formula, &Formula)> = holding
                     .iter()
-                    .flat_map(|&c| [(phi, c), (&current, c)])
+                    .flat_map(|&c| [(&both, c), (&current, c)])
                     .collect();
                 counts.pairs += pairs.len() as u64;
                 let (proved, error) = implications_each(&pairs, semantics, limits);
@@ -839,52 +857,45 @@ pub fn gate_climbed<B: Backend>(
     pool.extend(Counting::run(counter, |counting| {
         score(tops, phi, oracle, counting)
     }));
-    gate.repairs = maximal(
-        phi,
-        &pool,
-        invariant,
-        semantics,
-        limits,
-        pruning,
-        &mut gate.errors,
-    );
+    gate.repairs = survivors(phi, &pool, invariant, semantics, limits, pruning, &mut gate);
     finish(&mut gate, oracle, limits);
     (gate, counts)
 }
 
 /// The gate's two Spot steps: the distinct holders of `population` that
-/// `phi` implies and that are not valid modulo `invariant`, then the
-/// maximal ones among them, most similar to φ first. Batch errors go to
-/// `errors`.
-fn maximal(
+/// are not valid modulo `invariant`, each flagged with whether `phi`
+/// implies it, then the maximal ones among them, most similar to φ first.
+/// Batch errors and the maximality pairs go to `gate`.
+fn survivors(
     phi: &Formula,
     population: &[Scored],
     invariant: &Formula,
     semantics: Semantics,
     limits: Limits,
     pruning: Limits,
-    errors: &mut Vec<String>,
+    gate: &mut Gate,
 ) -> Vec<Repair> {
     let mut seen = HashSet::new();
     let holding: Vec<&Scored> = population
         .iter()
         .filter(|s| s.holds() && seen.insert(s.formula.canonical()))
         .collect();
-    // Pair 2k asks whether φ implies candidate k, pair 2k + 1 whether
-    // candidate k is valid modulo the invariant, which the search's filter
-    // may have let through on a failed batch.
+    // Pair 2k asks whether φ implies candidate k, for its flag, and pair
+    // 2k + 1 whether candidate k is valid modulo the invariant, which the
+    // search's filter may have let through on a failed batch.
     let pairs: Vec<(&Formula, &Formula)> = holding
         .iter()
         .flat_map(|s| [(phi, &s.formula), (invariant, &s.formula)])
         .collect();
     let (proved, error) = implications_each(&pairs, semantics, limits);
-    errors.extend(error);
+    gate.errors.extend(error);
     let mut candidates: Vec<Repair> = holding
         .iter()
         .zip(proved.chunks(2))
-        .filter(|(_, proved)| proved[0] && !proved[1])
-        .map(|(s, _)| Repair {
+        .filter(|(_, proved)| !proved[1])
+        .map(|(s, proved)| Repair {
             formula: s.formula.clone(),
+            weakening: proved[0],
             similarity: s.objectives[SIMILARITY],
             semantic: s.objectives[SEMANTIC],
             vacuity: Vacuity::default(),
@@ -896,30 +907,20 @@ fn maximal(
             .total_cmp(&a.similarity)
             .then_with(|| a.formula.cmp(&b.formula))
     });
-    // pairs[k] asks whether candidate i implies candidate j, for every i ≠ j.
-    let n = candidates.len();
-    let index: Vec<(usize, usize)> = (0..n)
-        .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
-        .collect();
-    let pairs: Vec<(&Formula, &Formula)> = index
-        .iter()
-        .map(|&(i, j)| (&candidates[i].formula, &candidates[j].formula))
-        .collect();
-    let (proved, error) = implications_each(&pairs, semantics, pruning);
-    errors.extend(error);
-    let mut implies = vec![vec![false; n]; n];
-    for (&(i, j), proved) in index.iter().zip(proved) {
-        implies[i][j] = proved;
-    }
-    // j is dropped when a strictly stronger survivor implies it, or an
-    // equivalent one that sorts before it.
-    let dropped: Vec<bool> = (0..n)
-        .map(|j| (0..n).any(|i| implies[i][j] && (i < j || !implies[j][i])))
-        .collect();
+    let kept = maximal_set(candidates.len(), |pairs| {
+        gate.pruning_pairs += pairs.len();
+        let pairs: Vec<(&Formula, &Formula)> = pairs
+            .iter()
+            .map(|&(i, j)| (&candidates[i].formula, &candidates[j].formula))
+            .collect();
+        let (proved, error) = implications_each(&pairs, semantics, pruning);
+        gate.errors.extend(error);
+        proved
+    });
     candidates
         .into_iter()
-        .zip(dropped)
-        .filter(|(_, dropped)| !dropped)
+        .zip(kept)
+        .filter(|(_, kept)| *kept)
         .map(|(repair, _)| repair)
         .collect()
 }
@@ -967,6 +968,32 @@ mod tests {
     use super::*;
     use crate::ltl::tests::f;
     use crate::oracle::{Lasso, Valuation, Words};
+
+    #[test]
+    fn the_incremental_maximal_set_matches_every_pair() {
+        // Candidate i stands for the set of words sets[i], so i implies j
+        // when sets[i] ⊆ sets[j]. Few bits make ties and chains common.
+        for seed in 0..500 {
+            let mut rng = Rng::new(seed);
+            let n = rng.below(30);
+            let sets: Vec<u32> = (0..n).map(|_| rng.below(16) as u32).collect();
+            let implies = |i: usize, j: usize| sets[i] & !sets[j] == 0;
+            let every_pair: Vec<bool> = (0..n)
+                .map(|j| !(0..n).any(|i| i != j && implies(i, j) && (i < j || !implies(j, i))))
+                .collect();
+            let (mut asked, mut calls) = (0, 0);
+            let kept = maximal_set(n, |pairs| {
+                asked += pairs.len();
+                calls += 1;
+                pairs.iter().map(|&(i, j)| implies(i, j)).collect()
+            });
+            assert_eq!(kept, every_pair, "seed {seed}, sets {sets:?}");
+            assert!(
+                asked <= n.saturating_sub(1) * n,
+                "seed {seed}: {asked} pairs"
+            );
+        }
+    }
 
     /// A model whose only run alternates `x` and `y` forever, so `x & y`
     /// never holds, as two values of one state variable never do.

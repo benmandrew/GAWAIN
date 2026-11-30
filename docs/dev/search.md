@@ -1,10 +1,12 @@
-# The weakening search
+# The repair search
 
-`src/search/` breeds candidate weakenings φ' of one LTL property φ that the model M violates, scores them with the tiered oracle, and selects under NSGA-II. An output gate then keeps only the candidates proved to be weakenings that hold on M and that no other survivor beats. The `weaken` binary (`src/main.rs`) runs it over the nuXmv back end. This file records the loop, the objectives, the gate, and which parts of PEREDUR (`~/projects/peredur`) were left out and why.
+`src/search/` breeds candidate repairs φ' of one LTL property φ that the model M violates, scores them with the tiered oracle, and selects under NSGA-II. A *repair* is any φ' with M ⊨ φ' that is not trivial on M (not valid modulo the encoding invariant I, and not true at the initial state alone) and that is close to φ. φ ⇒ φ' is not required ("Repair mode"). An output gate keeps the candidates that hold on M, are not trivial, and that no other survivor beats, and flags each one that Spot proves a weakening. The `weaken` binary (`src/main.rs`) runs it over the nuXmv back end. This file records the loop, the objectives, the gate, and which parts of PEREDUR (`~/projects/peredur`) were left out and why.
+
+Until 2026-11-30 the problem required φ ⇒ φ', the gate reported only proved weakenings, and from 2026-11-03 the search demoted holders that φ did not imply ("Keeping the search on weakenings"). Every measurement in `docs/dev/` before that date was taken in this *weakening mode*, unless it names repair mode.
 
 ## The degeneracy filter
 
-An instance (M, φ) is worth weakening only when M ⊭ φ and M ⊭ ¬φ. If M ⊨ φ, there is nothing to weaken. If M ⊨ ¬φ, φ fails on every run of M, so on M the weakening ¬φ ∨ χ is equivalent to χ, and every repair that holds is some truth of M to which φ contributes nothing. `instance::classify` asks the search's own oracle about φ and then ¬φ, and returns `Proper`, `Satisfied` or `Degenerate`. Both verdicts are memoised, and each refuting lasso goes into the lasso tier, so the search starts with them. ¬φ is not asked when M ⊨ φ.
+An instance (M, φ) needs a repair only when M ⊭ φ. Under weakening mode it was worth weakening only when M ⊭ ¬φ too: if M ⊨ ¬φ, φ fails on every run of M, so on M the weakening ¬φ ∨ χ is equivalent to χ, and every weakening that holds is some truth of M to which φ contributes nothing. A repair need not weaken φ, so a *degenerate* instance (M ⊨ ¬φ) is now searched as well; `search_bench` records its class as `degenerate`, and `weaken` prints `instance: degenerate`. The rest of this section describes the filter as it ran in weakening mode. `instance::classify` asks the search's own oracle about φ and then ¬φ, and returns `Proper`, `Satisfied` or `Degenerate`. Both verdicts are memoised, and each refuting lasso goes into the lasso tier, so the search starts with them. ¬φ is not asked when M ⊨ φ.
 
 The `weaken` binary runs `classify` before the search. It prints one line to stderr and exits with status 1 for `Satisfied` and 3 for `Degenerate`, without searching; status 2 stays the usage error. A check with no verdict (a timeout or a tool error) does not drop the instance. The binary prints a warning naming the formula and the reason, and searches anyway, because an `Unknown` proves neither case and a filter that dropped it would make the benchmark set depend on machine load. Earlier versions exited with status 2 when φ's own verdict was unknown. A proper instance prints `instance: proper time=…`, the wall time of the two checks. The bench scripts `bench/rers_filter.py` and `bench/lmcs_check.py` run the same two checks in Python, with SPIN and nuXmv directly; a Rust benchmark loader should call `classify`.
 
@@ -351,11 +353,11 @@ The time in process fell by a third over the corpus, and on 51 of the 66 dumps. 
 The gate (`search::gate`) runs once, on the final population.
 
 1. Keep the distinct candidates with status 1.
-2. In one `ltlfilt` batch, ask for each candidate whether φ implies it and whether the encoding invariant I implies it (see below). Keep the ones proved implied by φ and not proved implied by I. A failed batch is retried one pair per exec, so a pair Spot cannot decide drops only its own candidate.
-3. In a second batch, ask every ordered pair of survivors whether one implies the other. Drop a candidate that a strictly stronger survivor implies. Of two equivalent survivors, keep the one more similar to φ, then the smaller in formula order. A pair Spot cannot decide, even alone, proves no implication, so neither of its candidates drops on its account.
+2. In one `ltlfilt` batch, ask for each candidate whether φ implies it and whether the encoding invariant I implies it (see below). Keep the ones not proved implied by I, and flag each one proved implied by φ as a weakening (`Repair::weakening`, `"weakening"` in `search_bench`'s JSON). A failed batch is retried one pair per exec, so a pair Spot cannot decide drops only its own candidate.
+3. Keep the maximal survivors, in one set over weakenings and the rest alike ("Incremental maximality"). Drop a candidate that a strictly stronger survivor implies. Of two equivalent survivors, keep the one more similar to φ, then the smaller in formula order. A pair Spot cannot decide, even alone, proves no implication, so neither of its candidates drops on its account.
 4. Flag where each surviving repair is vacuous on M (see below). This step asks the oracle, not Spot, and never drops a repair.
 
-So every reported repair φ' has M ⊨ φ' proved by the oracle and φ ⇒ φ' proved by Spot. Spot does not prove I ⇒ φ', and does not prove any other reported repair stronger than it.
+So every reported repair φ' has M ⊨ φ' proved by the oracle. Spot does not prove I ⇒ φ', and does not prove any other reported repair stronger than it, whether either is a weakening or not. `search_bench` also prints each repair's *kept* and *share* ("Drift").
 
 ### Simplified forms
 
@@ -576,7 +578,9 @@ Three seeds on one instance say nothing about which search is better. They show 
 
 ## Keeping the search on weakenings
 
-The gate reports only proved weakenings, but until this change the search scored status 1 for any candidate that held on M. A holder that φ does not imply can never be a repair, yet it kept its place in the population and bred. On seed 1 of the evaluation sets the funnel measured how much of the final population this wasted. On the model sets a median run ended with 23 holders, of which φ implied 2, and the gate kept 1. On the trace sets it ended with 16 holders, of which 11 were implied and non-trivial, and the gate kept 2.
+*Removed on 2026-11-30*, when repair mode became the problem definition: a holder now keeps status 1 whether φ implies it or not, and `--weakening` is gone from `search_bench`. The measurements under "Repair mode" and "Drift" motivated the removal, since most of the holders this filter demoted were near-weakenings that kept more of φ's rejections than the weakenings in the same run. The section records the filter as it ran.
+
+The gate reported only proved weakenings, but until this change the search scored status 1 for any candidate that held on M. A holder that φ does not imply can never be a repair, yet it kept its place in the population and bred. On seed 1 of the evaluation sets the funnel measured how much of the final population this wasted. On the model sets a median run ended with 23 holders, of which φ implied 2, and the gate kept 1. On the trace sets it ended with 16 holders, of which 11 were implied and non-trivial, and the gate kept 2.
 
 The *weakening filter* closes that gap inside the search. `drop_valid` already sends each generation's holders to `ltlfilt` to ask whether I implies them. With the filter on, the same exec also asks whether φ implies each holder, and a holder that φ is not proved to imply scores status 0. An unanswered pair demotes too, so the filter never promotes a candidate that the gate would reject. The candidate stays in the population with its similarities, so the search can still pass through it on the way to a weakening. The filter is the default: `search_bench --weakening demote`, and always on in `weaken`. `--weakening ignore` restores the old scoring, and every arm of `bench/graded_run.py` measured before the change passes it.
 
@@ -599,6 +603,64 @@ On the traces the filter finds more. A trace set's back-end calls are packed eva
 Strength did not change on either set. The net subsumption share of the pooled maximal sets has median 0.000 on both. On the traces 1,887 LTLf pairs were left undecided and read as not implied.
 
 The filter costs one implication pair per holder per generation, in an exec the search already makes. It became the default on 2026-11-03. It answers the low repair counts in part only. Most of the gap between holders and repairs on the trace sets is subsumption among true weakenings, which the gate's maximality step removes by design.
+
+## Repair mode
+
+PEREDUR's repairs need not weaken the original specification. Since 2026-11-30 repair mode is GAWAIN's only mode and its problem definition: a repair is any φ' with M ⊨ φ', non-trivial on M (not valid modulo I, and not implied by I ∧ Init under the default `--initial filter`), and close to φ. The gate keeps any holder that is not valid modulo the invariant and marks each repair with `"weakening"`, whether Spot proves φ ⇒ φ'. The flag is kept because the evaluation compares the weakening subset with CEGIW, whose repairs are weakenings, and with the RERS `precedes` targets. Every holder keeps status 1 in the search, and `Steering::Gated` strengthens every parent that holds and weakens every other.
+
+Maximality runs over one set. The first version of repair mode, behind `--output any`, kept a separate maximal set for the weakenings, so that a holder φ does not imply could not drop a true weakening from the output. It no longer does: no reported repair is implied by another reported repair, whatever its class, because a reported repair that another one implies is redundant to the user whether or not it weakens φ. A weakening that a non-weakening implies is now dropped, and the weakening subset of a run's repairs is the set of weakenings among the maximal repairs, not the maximal weakenings.
+
+The measurements below ran the first version, with `--output any --weakening ignore` (the arm `repair` in `bench/graded_run.py`) and two maximal sets.
+
+On seed 1 of the evaluation sets (`repair-mode` at `a3ea492`, local machine), the gate saw a median of 23 holders on the 99 model runs and 16 on the 125 trace runs. The model runs reported 138 weakenings and 629 other repairs, a median of 1 and 6 per run. The trace runs reported 291 and 296, a median of 2 and 1. What the non-weakenings say about φ has not been measured. The rejection strength and the CEGIW comparison assume weakenings, and a drift measure would be needed first.
+
+### Drift
+
+The rejection strength assumes φ ⇒ φ', so it says nothing about the behaviour a non-weakening newly rejects. *Drift* measures that part, as `Counter::drifts` computes and `score --drift` prints. It reports three numbers per repair, all over the lasso count of the similarity (finite words under LTLf):
+
+- *share*, `count(φ & ¬φ') / count(φ)`, the fraction of φ's lassos that φ' rejects;
+- *kept*, the rejection strength over `¬φ & ¬φ'`, which stays sound when φ does not imply φ'.
+
+A log-scale drift, `log count(φ & ¬φ') / log count(φ)`, is printed too, but it cannot separate near-weakenings from the rest. Counts grow exponentially in the bound, so a share of 10⁻¹⁶ still scores about 0.9 on the log scale, and the median non-weakening on the models scores 0.90. The share is the measure to read.
+
+Every repair from the repair-mode runs above was scored (`bench/results/drift-repairs.csv`, 1,354 repairs, 3 failed counts on one LTLf counter instance). Every weakening scored a share of exactly 0, as it must. For the non-weakenings:
+
+| | Models | Traces, LTL | Traces, LTLf |
+|---|---|---|---|
+| Non-weakenings | 629 | 43 | 250 |
+| Share, median | 0.03 | < 10⁻³ | < 10⁻³ |
+| Share < 10⁻³ | 236 | 33 | 166 |
+| Share < 0.1 | 391 | 41 | 230 |
+| Share = 1 | 1 | 0 | 0 |
+| Kept, median | 0.95 | 0.76 | 0.95 |
+
+Most non-weakenings are near-weakenings. On the models 236 of 629 reject less than 0.1% of φ's lassos, and on the traces 199 of 293 do. A near-weakening is a repair with a share below 10⁻³. 48 of the 99 model runs reported one, and in 31 of them it kept more of φ's rejections than every weakening in the same run. 34 model runs reported no weakening at all, and 27 of those had a near-weakening. On the traces, 66 of 118 runs reported a near-weakening, 26 had one that kept more than every weakening, and 5 runs reported no weakening.
+
+So repair mode mostly finds properties close to φ that the weakening problem excludes. A share of 10⁻¹⁶ still means φ' rejects some behaviour φ allowed, and whether that behaviour matters is a question for the user that no count answers. Drift stays a reporting score, and the search does not use it.
+
+## Incremental maximality
+
+The maximality step first asked Spot about every ordered pair of survivors, n(n − 1) pairs in one `ltlfilt` exec. Repair mode sends far more survivors to it, so the step now grows the maximal set incrementally (`search::maximal_set`). It runs once, over every survivor ("Repair mode"); the measurements below ran it within each class. Each candidate is compared with the current maximal set only, and a candidate that a member implies never meets the rest. With exact verdicts the result is the same.
+
+The first incremental version made one exec per survivor. On the repair-mode runs above, against every pair (the same seeds and populations, so only the gate differs):
+
+| | Models, every pair | Models, per survivor | Traces, every pair | Traces, per survivor |
+|---|---|---|---|---|
+| Pairs, total | 40,152 | 16,732 | 25,730 | 9,306 |
+| Pairs, median per run | 380 | 126 | 182 | 48 |
+| Gate wall, median | 0.76 s | 1.05 s | 0.12 s | 0.30 s |
+| Gate wall, total | 318 s | 360 s | 408 s | 248 s |
+| Slowest gate | 123 s | 124 s | 192 s | 107 s |
+
+Neither won outright. LTL pairs are cheap, so on the models the extra execs cost more than the pairs saved, and only 1 of 99 runs was faster. A few `ltlf-learning` runs had LTLf pairs that took seconds each, and there skipping pairs halved the slowest gates. The two agreed on 98 of 99 model runs and 122 of 125 trace runs. The three trace runs that differ had Spot batches fail in the gate, so undecided pairs led to different picks. The model run that differs, BEEM lamport 6-4, reported no gate errors, and the cause was not found.
+
+The version kept takes `MAXIMAL_BATCH` = 8 survivors per exec. Each batch is compared with the maximal set in both directions and with itself, and then joins in order. That cuts the execs by about 8 and still skips the pairs among candidates that have dropped. It has not been measured against the other two.
+
+## The output climb
+
+`search::gate_climbed` (`--climb on`, off by default) climbs each maximal repair r through one-step strengthenings before the gate's last maximality step. "Output climb" in `docs/dev/order-search.md` describes the candidates, the order and the costs. A candidate c, which implies r by the rule's soundness, is a step when M ⊨ c, Spot proves (φ ∧ r) ⇒ c, and Spot does not prove r ⇒ c. The candidates are tried most similar to φ first, the first to pass becomes r, and a climb takes at most 32 steps.
+
+The rule replaced φ ⇒ c on 2026-11-30. Under weakening mode every repair was a weakening, and φ ⇒ c kept the climb inside the weakenings. A repair that φ does not imply has no strengthening that φ implies, since c ⇒ r, so the old rule could never move it. The new rule asks that the step remove only behaviours φ also forbids. With c ⇒ r and (φ ∧ r) ⇒ c, φ ∧ c ≡ φ ∧ r, so φ & ¬c and φ & ¬r have the same count and the share is unchanged, and ¬φ & ¬c contains ¬φ & ¬r, so kept cannot fall ("Drift"). For a weakening r, φ ∧ r ≡ φ, so the rule reduces exactly to the old one. It has no tuning parameter, and it costs one Spot implication per candidate that holds, as before. `proofs/Gawain/Gating.lean` proves the equivalence and that a climbed c that M satisfies is a repair.
 
 ## Left out of PEREDUR
 

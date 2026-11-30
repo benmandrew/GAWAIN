@@ -1,4 +1,4 @@
-//! Runs one weakening search on any back end and prints one JSON line, for
+//! Runs one repair search on any back end and prints one JSON line, for
 //! the binary-against-graded ablation in `docs/dev/search.md` ("Measured
 //! runs"). The `weaken` binary is the user's entry point; this one adds the
 //! other back ends and the status flag.
@@ -8,9 +8,9 @@
 //!     [--atoms a,b,...] [--ltl 'φ'] [--property ID]
 //!     --seed N --generations G --population P
 //!     --status binary|graded|graded-feasible|graded-reserve-D
-//!     [--timeout SECS] [--memory-mb MB] [--degenerate skip|search]
+//!     [--timeout SECS] [--memory-mb MB]
 //!     [--initial ignore|flag|filter] [--search ga|random]
-//!     [--semantic accepted|rejected] [--weakening ignore|demote]
+//!     [--semantic accepted|rejected]
 //!     [--crossover-rate R] [--monotone-share R]
 //!     [--monotone-direction both|weaken|gated] [--rules peredur|ordered]
 //!     [--demotion off|on] [--climb off|on]
@@ -32,10 +32,9 @@
 //!
 //! Every group keeps only φ's atoms, since mutation draws no other.
 //! `--timeout` and `--memory-mb` bound each back-end call (default 120 s
-//! and 4096 MB). A degenerate instance (M ⊨ ¬φ) is classified and not
-//! searched, unless `--degenerate search` is given: CEGIW's case studies
-//! include degenerate ones, and `bench/baselines_cegiw.py` compares the
-//! two tools there too. `--initial flag` finds the initial-state
+//! and 4096 MB). Every instance but a satisfied one (M ⊨ φ) is searched,
+//! a degenerate one (M ⊨ ¬φ) included, since a repair need not weaken φ.
+//! `--initial flag` finds the initial-state
 //! predicate Init of M over φ's atoms ([`initial`]) and marks each repair
 //! that I ∧ Init implies; `--initial filter` also puts I ∧ Init in place of
 //! I in the search's validity filter and the gate, so those repairs drop
@@ -44,9 +43,7 @@
 //! random-mutation baseline ([`random_search`]) in place of the genetic
 //! search, the default `ga`. `--semantic rejected` counts the
 //! model-counting similarity over the negations ([`Side::Rejected`]), in
-//! place of the default `accepted`. The default `--weakening demote` scores
-//! status 0 for a candidate that holds but that φ is not proved to imply
-//! ([`drop_valid`](gawain::search::drop_valid)); `ignore` keeps its status.
+//! place of the default `accepted`.
 //! `--crossover-rate` and
 //! `--monotone-share`, each in [0, 1], set [`Params::crossover_rate`] and
 //! [`Params::p_monotone`] for the rate sweep (defaults 0.1 and 0.25).
@@ -64,7 +61,10 @@
 //! `explicit` only. `--log-queries PATH` writes each formula
 //! that reaches the back end to PATH, one per line, for
 //! `examples/abstraction_replay.rs`. The JSON line holds the instance class, the repairs with
-//! their simplified forms and similarities, the search that ran, the candidates it bred and
+//! their simplified forms, similarities, whether Spot proves each a
+//! weakening, and its `kept` and `share` ([`Counter::drifts`]; `null`
+//! where a count failed), the pairs the gate's maximality step asked, the
+//! search that ran, the candidates it bred and
 //! scored, and the counters of the oracle, the counter and the
 //! grader. It is read by `bench/graded_stats.py`.
 
@@ -93,7 +93,7 @@ use gawain::search::{
     Status, Steering,
 };
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--degenerate skip|search] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--weakening ignore|demote] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--abstraction on|off] [--log-queries PATH]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--abstraction on|off] [--log-queries PATH]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -124,7 +124,6 @@ struct Args {
     status: Option<Status>,
     timeout: u64,
     memory_mb: u64,
-    search_degenerate: bool,
     initial: Initial,
     random: bool,
     side: Side,
@@ -136,7 +135,6 @@ struct Args {
     climb: bool,
     abstraction: Option<bool>,
     log_queries: Option<String>,
-    weakening: bool,
 }
 
 /// What `--initial` asks of the initial-state predicate.
@@ -155,7 +153,6 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         timeout: 120,
         memory_mb: 4096,
-        weakening: Params::new(0, 0).weakening,
         crossover_rate: Params::new(0, 0).crossover_rate,
         p_monotone: Params::new(0, 0).p_monotone,
         ..Args::default()
@@ -205,13 +202,6 @@ fn parse_args() -> Result<Args, String> {
             }
             "--timeout" => args.timeout = number()?,
             "--memory-mb" => args.memory_mb = number()?,
-            "--degenerate" => {
-                args.search_degenerate = match value.as_str() {
-                    "search" => true,
-                    "skip" => false,
-                    _ => return Err(format!("--degenerate {value}: skip or search")),
-                }
-            }
             "--initial" => {
                 args.initial = match value.as_str() {
                     "ignore" => Initial::Ignore,
@@ -272,13 +262,6 @@ fn parse_args() -> Result<Args, String> {
                     "accepted" => Side::Accepted,
                     "rejected" => Side::Rejected,
                     _ => return Err(format!("--semantic {value}: accepted or rejected")),
-                }
-            }
-            "--weakening" => {
-                args.weakening = match value.as_str() {
-                    "demote" => true,
-                    "ignore" => false,
-                    _ => return Err(format!("--weakening {value}: ignore or demote")),
                 }
             }
             _ => return Err(format!("unknown flag {flag}")),
@@ -475,10 +458,9 @@ fn search_on<B: Backend>(
     let mut grading = Default::default();
     let mut search_wall = 0.0;
     let mut gate_wall = 0.0;
-    if class.starts_with("proper") || (args.search_degenerate && class == "degenerate") {
+    if class != "satisfied" {
         let params = Params {
             status: args.status.unwrap_or_default(),
-            weakening: args.weakening,
             crossover_rate: args.crossover_rate,
             p_monotone: args.p_monotone,
             steering: args.steering,
@@ -567,18 +549,26 @@ fn search_on<B: Backend>(
             }
             None => vec![None; outcome.repairs.len()],
         };
-        for (i, (repair, flag)) in outcome.repairs.iter().zip(flags).enumerate() {
+        let formulas: Vec<Formula> = outcome.repairs.iter().map(|r| r.formula.clone()).collect();
+        let drifts = counter.drifts(&formulas);
+        let number = |x: Option<f64>| x.map_or("null".to_string(), |x| format!("{x:.6e}"));
+        for (i, ((repair, flag), drift)) in
+            outcome.repairs.iter().zip(flags).zip(drifts).enumerate()
+        {
             if i > 0 {
                 repairs.push(',');
             }
             let _ = write!(
                 repairs,
-                "{{\"formula\":{},\"simplified\":{},\"similarity\":{:.6},\"semantic\":{:.6},\"vacuous\":{}",
+                "{{\"formula\":{},\"simplified\":{},\"similarity\":{:.6},\"semantic\":{:.6},\"vacuous\":{},\"weakening\":{},\"kept\":{},\"share\":{}",
                 json(&repair.formula.to_string()),
                 json(&repair.simplified),
                 repair.similarity,
                 repair.semantic,
-                repair.vacuity.subformulae.len()
+                repair.vacuity.subformulae.len(),
+                repair.weakening,
+                number(drift.map(|d| d.kept)),
+                number(drift.map(|d| d.share)),
             );
             if let Some(flag) = flag {
                 let _ = write!(repairs, ",\"initial_trivial\":{flag}");
@@ -587,6 +577,11 @@ fn search_on<B: Backend>(
         }
         let errors: Vec<String> = outcome.errors.iter().map(|e| json(e)).collect();
         field(&mut out, "gate_errors", &format!("[{}]", errors.join(",")));
+        field(
+            &mut out,
+            "pruning_pairs",
+            &outcome.pruning_pairs.to_string(),
+        );
     }
     repairs.push(']');
     field(&mut out, "repairs", &repairs);

@@ -1,13 +1,14 @@
-//! End-to-end tests of the weakening search: the monotone rewrite moves the
-//! way it says (checked by Spot), the output gate keeps only maximal proved
-//! weakenings, and the `weaken` binary finds repairs that a direct nuXmv
-//! check and Spot confirm, on a small model and on LMCS-2006 abp4 `p2false`.
-//! `search_bench --search random`, the random-mutation baseline, finds
-//! such repairs too, reproducibly, on the same budget as the genetic search.
-//! The weakening filter demotes a candidate that holds but that φ does not
-//! imply. Maximality demotion demotes a strictly implied holder, the output
-//! climb reaches strict proved strengthenings of a repair, and
-//! `search_bench` runs with the three order arms on.
+//! End-to-end tests of the repair search: the monotone rewrite moves the
+//! way it says (checked by Spot), the output gate keeps one maximal set of
+//! repairs and flags the weakenings among them, and the `weaken` binary
+//! finds repairs that a direct nuXmv check and Spot confirm, on a small
+//! model and on LMCS-2006 abp4 `p2false`. `search_bench --search random`,
+//! the random-mutation baseline, finds such repairs too, reproducibly, on
+//! the same budget as the genetic search. The validity filter keeps a
+//! holder that φ does not imply. Maximality demotion demotes a strictly
+//! implied holder, the output climb reaches strict strengthenings of a
+//! repair that keep φ ∧ r, and `search_bench` runs with the three order
+//! arms on.
 //!
 //! Each test skips, with a reason on stderr, when a tool or the benchmark
 //! data is missing.
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use common::{formula, have, parse};
 use gawain::count::Counter;
-use gawain::ltl::Formula;
+use gawain::ltl::{BinaryOp, Formula};
 use gawain::oracle::nuxmv::{exclusive_groups, Nuxmv};
 use gawain::oracle::process::Limits;
 use gawain::oracle::{implications, Backend, Oracle, Semantics, Verdict, Words};
@@ -159,10 +160,10 @@ fn oracle_on(name: &str, text: &str, atoms: &[&str]) -> Oracle<Nuxmv> {
 }
 
 #[test]
-fn the_gate_keeps_maximal_proved_weakenings() {
+fn the_gate_keeps_maximal_repairs_and_flags_weakenings() {
     if !have(
         &["nuXmv", "ltlfilt"],
-        "the_gate_keeps_maximal_proved_weakenings",
+        "the_gate_keeps_maximal_repairs_and_flags_weakenings",
     ) {
         return;
     }
@@ -179,7 +180,7 @@ fn the_gate_keeps_maximal_proved_weakenings() {
         scored("G (a -> X b | X X b)", true, &phi),
         // Equivalent to the previous one, as similar, and later in order.
         scored("G (a -> X X b | X b)", true, &phi),
-        // Holds, but φ does not imply it.
+        // Holds, but φ does not imply it: a repair, not a weakening.
         scored("F b", true, &phi),
         // Holds and φ implies it, but it is valid.
         scored("G (a -> X b | a)", true, &phi),
@@ -196,16 +197,62 @@ fn the_gate_keeps_maximal_proved_weakenings() {
         LIMITS,
     );
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    let kept: Vec<Formula> = outcome.repairs.iter().map(|r| r.formula.clone()).collect();
-    assert_eq!(kept, [parse("G (a -> X b | X X b)")]);
+    let kept: Vec<(Formula, bool)> = (outcome.repairs.iter())
+        .map(|r| (r.formula.clone(), r.weakening))
+        .collect();
+    assert_eq!(
+        kept,
+        [(parse("G (a -> X b | X X b)"), true), (parse("F b"), false)]
+    );
     assert_eq!(outcome.repairs[0].vacuity, Vacuity::default());
 }
 
 #[test]
-fn the_weakening_filter_demotes_holders_that_phi_does_not_imply() {
+fn a_repair_that_is_no_weakening_drops_the_weakening_it_implies() {
+    if !have(
+        &["nuXmv", "ltlfilt"],
+        "a_repair_that_is_no_weakening_drops_the_weakening_it_implies",
+    ) {
+        return;
+    }
+    let mut oracle = oracle_on(
+        "free.smv",
+        "MODULE main\nVAR a : boolean; b : boolean;\n",
+        &["a", "b"],
+    );
+    let phi = parse("G (a -> X b)");
+    let population = [
+        // A weakening, which G F b implies.
+        scored("G (a -> F b)", true, &phi),
+        // Not implied by φ: G F b implies F b, which implies F (a | b).
+        scored("F (a | b)", true, &phi),
+        scored("F b", true, &phi),
+        scored("G F b", true, &phi),
+        // Valid, so never a repair.
+        scored("F b | G !b", true, &phi),
+    ];
+    let outcome = gate(
+        &phi,
+        &population,
+        &Formula::tt(),
+        &mut oracle,
+        LIMITS,
+        LIMITS,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let kept: Vec<(Formula, bool)> = (outcome.repairs.iter())
+        .map(|r| (r.formula.clone(), r.weakening))
+        .collect();
+    assert_eq!(kept, [(parse("G F b"), false)]);
+    // Four survivors: never more than every ordered pair.
+    assert!(outcome.pruning_pairs <= 12, "{}", outcome.pruning_pairs);
+}
+
+#[test]
+fn the_validity_filter_keeps_holders_that_phi_does_not_imply() {
     if !have(
         &["ltlfilt"],
-        "the_weakening_filter_demotes_holders_that_phi_does_not_imply",
+        "the_validity_filter_keeps_holders_that_phi_does_not_imply",
     ) {
         return;
     }
@@ -226,23 +273,13 @@ fn the_weakening_filter_demotes_holders_that_phi_does_not_imply() {
             .map(|s| (s.formula.to_string(), s.objectives[STATUS]))
             .collect()
     };
-    let tt = Formula::tt();
-    let plain = drop_valid(population(), &tt, None, Semantics::Infinite, LIMITS);
-    let demoted = drop_valid(population(), &tt, Some(&phi), Semantics::Infinite, LIMITS);
+    let kept = drop_valid(population(), &Formula::tt(), Semantics::Infinite, LIMITS);
     let text = |s: &str| parse(s).to_string();
     assert_eq!(
-        statuses(plain),
+        statuses(kept),
         [
             (text("G (a -> F b)"), 1.0),
             (text("F b"), 1.0),
-            (text("G b"), 0.0)
-        ]
-    );
-    assert_eq!(
-        statuses(demoted),
-        [
-            (text("G (a -> F b)"), 1.0),
-            (text("F b"), 0.0),
             (text("G b"), 0.0)
         ]
     );
@@ -377,8 +414,9 @@ fn flagged(stdout: &str) -> Vec<(Formula, String)> {
         .collect()
 }
 
-/// Checks every repair again: nuXmv on the model, Spot for φ ⇒ φ'.
-fn confirm(model: &Path, atoms: &str, phi: &Formula, found: &[Formula]) {
+/// Checks every repair again: nuXmv on the model, Spot that none is
+/// valid.
+fn confirm(model: &Path, atoms: &str, found: &[Formula]) {
     let mut direct = Nuxmv::new(model, atoms.split(','), LIMITS);
     for repair in found {
         assert_eq!(
@@ -387,11 +425,17 @@ fn confirm(model: &Path, atoms: &str, phi: &Formula, found: &[Formula]) {
             "{repair} fails on the model"
         );
     }
-    let pairs: Vec<_> = found.iter().map(|r| (phi, r)).collect();
+    let tt = Formula::tt();
+    let pairs: Vec<_> = found.iter().map(|r| (&tt, r)).collect();
     let proved = implications(&pairs, Semantics::Infinite, LIMITS).expect("the batch answers");
     for (repair, proved) in found.iter().zip(proved) {
-        assert!(proved, "{phi} does not imply {repair}");
+        assert!(!proved, "{repair} is valid");
     }
+}
+
+/// Whether Spot proves `p` ⇒ `q`, for each pair.
+fn implied(pairs: &[(&Formula, &Formula)]) -> Vec<bool> {
+    implications(pairs, Semantics::Infinite, LIMITS).expect("the batch answers")
 }
 
 fn write_model(name: &str, text: &str) -> PathBuf {
@@ -418,7 +462,7 @@ fn weaken_repairs_a_failing_property_reproducibly() {
     );
     let found = repairs(&stdout);
     assert!(!found.is_empty(), "no repair:\n{stdout}");
-    confirm(&model, ATOMS, &parse(PHI), &found);
+    confirm(&model, ATOMS, &found);
     // ack starts FALSE and req is free, so Init has both letters with !ack,
     // and no repair follows from it.
     let init = stdout
@@ -463,8 +507,8 @@ fn weaken_refuses_a_property_that_holds() {
 }
 
 #[test]
-fn search_bench_searches_a_degenerate_instance_only_when_asked() {
-    let test = "search_bench_searches_a_degenerate_instance_only_when_asked";
+fn search_bench_searches_a_degenerate_instance() {
+    let test = "search_bench_searches_a_degenerate_instance";
     if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
         return;
     }
@@ -473,25 +517,24 @@ fn search_bench_searches_a_degenerate_instance_only_when_asked() {
         "toggle.smv",
         "MODULE main\nVAR x : boolean;\nASSIGN init(x) := FALSE; next(x) := !x;\nDEFINE p := x;\n",
     );
-    let run = |degenerate: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_search_bench"))
-            .args(["--backend", "nuxmv", "--model"])
-            .arg(&model)
-            .args(["--atoms", "p", "--ltl", "G p", "--seed", "1"])
-            .args(["--generations", "5", "--population", "8"])
-            .args(["--status", "binary"])
-            .args(["--degenerate", degenerate])
-            .output()
-            .expect("run search_bench");
-        assert!(output.status.success(), "{output:?}");
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("\"instance\":\"degenerate\""), "{stdout}");
-        stdout
-    };
-    assert!(run("skip").contains("\"repairs\":[]"));
-    let searched = run("search");
-    say(&searched);
-    assert!(!searched.contains("\"repairs\":[]"), "{searched}");
+    let output = Command::new(env!("CARGO_BIN_EXE_search_bench"))
+        .args(["--backend", "nuxmv", "--model"])
+        .arg(&model)
+        .args(["--atoms", "p", "--ltl", "G p", "--seed", "1"])
+        .args(["--generations", "5", "--population", "8"])
+        .args(["--status", "binary"])
+        .output()
+        .expect("run search_bench");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    say(&stdout);
+    assert!(stdout.contains("\"instance\":\"degenerate\""), "{stdout}");
+    assert!(!stdout.contains("\"repairs\":[]"), "{stdout}");
+    // Each repair carries its weakening flag, kept and share.
+    let repairs = stdout.matches("\"formula\"").count();
+    for key in ["\"weakening\":", "\"kept\":", "\"share\":"] {
+        assert_eq!(stdout.matches(key).count(), repairs, "{key}: {stdout}");
+    }
 }
 
 #[test]
@@ -511,7 +554,7 @@ fn search_bench_flags_or_filters_repairs_true_at_the_start() {
             .arg(&model)
             .args(["--atoms", "p", "--ltl", "G p", "--seed", "1"])
             .args(["--generations", "5", "--population", "8"])
-            .args(["--status", "binary", "--degenerate", "search"]);
+            .args(["--status", "binary"]);
         if let Some(initial) = initial {
             command.args(["--initial", initial]);
         }
@@ -589,7 +632,7 @@ fn weaken_runs_on_lmcs_abp4_p2false() {
         String::from_utf8_lossy(&output.stderr)
     );
     let found = repairs(&stdout);
-    confirm(&model, ABP4_ATOMS, &parse(ABP4_PHI), &found);
+    confirm(&model, ABP4_ATOMS, &found);
     say(&format!(
         "weaken on abp4 p2false ({:.1}s, {} repairs, all confirmed):\n{stdout}",
         start.elapsed().as_secs_f64(),
@@ -663,7 +706,7 @@ fn search_bench_random_mutation_finds_repairs_that_hold() {
     assert!(first.contains("\"search\":\"random\""), "{first}");
     let found = bench_repairs(&first);
     assert!(!found.is_empty(), "no repair: {first}");
-    confirm(&model, ATOMS, &parse(PHI), &found);
+    confirm(&model, ATOMS, &found);
     // The same seed gives the same repairs.
     assert_eq!(bench_repairs(&run("random")), found);
     // Both searches breed 1 + G × P candidates and score at most that.
@@ -736,7 +779,10 @@ fn the_climb_reaches_strict_proved_strengthenings() {
         let found: Vec<Formula> = outcome.repairs.iter().map(|r| r.formula.clone()).collect();
         assert!(!found.contains(&start), "{found:?}");
         let model = write_model("cycle-climb-check.smv", CYCLE);
-        confirm(&model, &atoms.join(","), &phi, &found);
+        confirm(&model, &atoms.join(","), &found);
+        // r is a weakening, so the rule asks φ ⇒ c, as before.
+        let pairs: Vec<(&Formula, &Formula)> = found.iter().map(|r| (&phi, r)).collect();
+        assert!(implied(&pairs).into_iter().all(|p| p), "{found:?}");
         let pairs: Vec<(&Formula, &Formula)> = found
             .iter()
             .flat_map(|r| [(r, &start), (&start, r)])
@@ -750,6 +796,93 @@ fn the_climb_reaches_strict_proved_strengthenings() {
             );
         }
     }
+}
+
+/// `a` always holds, `b` and `c` alternate, `c` first, so φ = G (a & b)
+/// fails and F c holds without φ implying it.
+const ALTERNATE: &str = "MODULE main
+VAR x : boolean;
+ASSIGN init(x) := FALSE; next(x) := !x;
+DEFINE a := TRUE; b := x; c := !x;
+";
+
+/// `a` never holds, and `b` and `c` alternate, `c` first.
+const ALTERNATE_NO_A: &str = "MODULE main
+VAR x : boolean;
+ASSIGN init(x) := TRUE; next(x) := !x;
+DEFINE a := FALSE; b := !x; c := x;
+";
+
+/// The climb from `start` under φ = G (a & b) on `model`, with the repairs
+/// it reports and what it did.
+fn climb_from(name: &str, model: &str, start: &str) -> (Vec<(Formula, bool)>, u64) {
+    let phi = parse("G (a & b)");
+    let mut oracle = oracle_on(name, model, &["a", "b", "c"]);
+    let mut counter = Counter::new(&phi, Semantics::Infinite, LIMITS);
+    let (outcome, counts) = gate_climbed(
+        &phi,
+        &[scored(start, true, &phi)],
+        &Formula::tt(),
+        &mut oracle,
+        &mut counter,
+        RuleSet::Peredur,
+        LIMITS,
+        LIMITS,
+    );
+    say(&format!("{name}: {counts:?} {:?}", outcome.repairs));
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let found = (outcome.repairs.iter())
+        .map(|r| (r.formula.clone(), r.weakening))
+        .collect();
+    (found, counts.steps)
+}
+
+#[test]
+fn the_climb_strengthens_a_repair_that_is_no_weakening_within_phi() {
+    let test = "the_climb_strengthens_a_repair_that_is_no_weakening_within_phi";
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
+        return;
+    }
+    let (phi, start) = (parse("G (a & b)"), parse("F c"));
+    // φ does not imply F c, so every c that implies F c fails the old rule
+    // φ ⇒ c. Some, such as F (c & a), still hold and keep φ ∧ c ≡ φ ∧ F c.
+    assert_eq!(implied(&[(&phi, &start)]), [false]);
+    let (found, steps) = climb_from("alternate.smv", ALTERNATE, "F c");
+    assert!(steps >= 1, "{found:?}");
+    let model = write_model("alternate-check.smv", ALTERNATE);
+    let tops: Vec<Formula> = found.iter().map(|(f, _)| f.clone()).collect();
+    confirm(&model, "a,b,c", &tops);
+    let both = |f: &Formula| Formula::binary(BinaryOp::And, phi.clone(), f.clone());
+    let phi_start = both(&start);
+    for (top, weakening) in &found {
+        assert!(!weakening, "{top} is a weakening");
+        let phi_top = both(top);
+        let pairs = [
+            (top, &start),
+            (&start, top),
+            (&phi_top, &phi_start),
+            (&phi_start, &phi_top),
+            (&phi, top),
+        ];
+        assert_eq!(
+            implied(&pairs),
+            [true, false, true, true, false],
+            "{top} against {start}"
+        );
+    }
+}
+
+#[test]
+fn the_climb_rejects_a_step_that_drops_behaviour_of_phi() {
+    let test = "the_climb_rejects_a_step_that_drops_behaviour_of_phi";
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
+        return;
+    }
+    // Every strengthening of F c that holds here, such as F c & !a or
+    // F (c & !b), rejects runs that G (a & b) & F c allows.
+    let (found, steps) = climb_from("alternate-no-a.smv", ALTERNATE_NO_A, "F c");
+    assert_eq!(steps, 0, "{found:?}");
+    assert_eq!(found, [(parse("F c"), false)]);
 }
 
 #[test]
@@ -795,7 +928,7 @@ fn search_bench_runs_the_order_arms() {
     say(&arms);
     let found = bench_repairs(&arms);
     assert!(!found.is_empty(), "no repair: {arms}");
-    confirm(&model, ATOMS, &parse(PHI), &found);
+    confirm(&model, ATOMS, &found);
     assert!(count(&arms, "climb_checked") > 0, "{arms}");
     assert_eq!(
         bench_repairs(&run(&[
