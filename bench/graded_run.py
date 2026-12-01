@@ -37,7 +37,8 @@ weakening filter, which is search_bench's default, and `mutation-weakening`,
 rerun with the filter on, and `tuned-ordered`, `tuned-gated`,
 `tuned-demotion`, `tuned-climb` and `tuned-order` (all four) for the order
 arms of docs/dev/order-search.md, and `mutation-climb`, the random-mutation
-baseline with the climb, to pair with `tuned-climb`, and `tuned-explicit`,
+baseline with the climb, to pair with `tuned-climb`, `climb-only`, one
+generation of weakenings of φ and the climb, and `tuned-explicit`,
 `tuned` without the localisation abstraction that the explicit back end
 puts in front by default (same verdicts, so it measures wall time only;
 "Localisation abstraction" in docs/dev/oracle.md), and `tuned-log`, `tuned` writing each back-end
@@ -150,6 +151,11 @@ ARMS = {
     # over random mutation is measured with it on both sides too.
     'mutation-climb': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75',
                        '--climb', 'on'],
+    # One generation of one-step weakenings of φ, then the gate's climb; the
+    # baseline for "does the GA add anything beyond the climb".
+    'climb-only': ['--status', 'binary', '--search', 'random', '--generations', '1',
+                   '--population', '40', '--crossover-rate', '0', '--monotone-share', '1',
+                   '--monotone-direction', 'weaken', '--climb', 'on'],
     # `tuned` without the localisation abstraction, for the explicit RERS
     # instances only: it gives the same verdicts, so only times change.
     # Runs of `tuned` on RERS before the abstraction became the default
