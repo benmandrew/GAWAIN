@@ -41,7 +41,9 @@ baseline with the climb, to pair with `tuned-climb`, `climb-only`, one
 generation of weakenings of φ and the climb, and `tuned-explicit`,
 `tuned` without the localisation abstraction that the explicit back end
 puts in front by default (same verdicts, so it measures wall time only;
-"Localisation abstraction" in docs/dev/oracle.md), and `tuned-log`, `tuned` writing each back-end
+"Localisation abstraction" in docs/dev/oracle.md), `tuned-noinit` and
+`mutation-noinit`, the headline arms with the initial-state filter off
+(`--initial ignore`), and `tuned-log`, `tuned` writing each back-end
 query to <run>.queries for examples/abstraction_replay.rs, and `repair` for
 repair mode; see ARMS. The `random` and
 `states` arms of the ablation ran from commit `ddd9648` (tag `archive/graded-arms`),
@@ -161,6 +163,11 @@ ARMS = {
     # Runs of `tuned` on RERS before the abstraction became the default
     # match this arm.
     'tuned-explicit': TUNED + ['--abstraction', 'off'],
+    # The headline arms with the initial-state filter off, for the critique's
+    # initial-state check.
+    'tuned-noinit': TUNED + ['--initial', 'ignore'],
+    'mutation-noinit': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75',
+                        '--initial', 'ignore'],
     # `tuned` writing every back-end query to <run>.queries, for
     # examples/abstraction_replay.rs.
     'tuned-log': TUNED + ['--log-queries', '{log}'],
