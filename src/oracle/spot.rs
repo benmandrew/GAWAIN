@@ -31,10 +31,12 @@
 //! calls [`implications`] directly, since a failed batch there only falls
 //! through to the back end.
 //!
-//! Under [`Semantics::Finite`], [`implications`] runs `ltlf2dfa -Hl -F -`
-//! instead, which builds the minimal DFA of each line, one HOA automaton per
-//! output line, and a pair is proved when its DFA marks no transition
-//! accepting. The other `ltlfilt` execs add `--from-ltlf`, which rewrites
+//! Under [`Semantics::Finite`], [`implications`] runs `ltlf2dfa
+//! --mtdfa-dot --translation=direct -F -` instead, which builds the MTDFA of
+//! each line, one DOT graph per line, and a pair is proved when its MTDFA has
+//! no accepting terminal. Until 2026-12 it printed each DFA in HOA (`-Hl`);
+//! the MTDFA gives the same verdicts and skips the conversion to an explicit
+//! automaton, which made each pair about three times faster. The other `ltlfilt` execs add `--from-ltlf`, which rewrites
 //! each line into LTL over a fresh atom ([`ALIVE`]) that holds on a finite
 //! prefix and never after. That route also decides implication, but on long
 //! LTLf formulas its ω-automata time out or need more than Spot's 32
@@ -83,8 +85,11 @@ pub fn implications(
     parse(&stdout, pairs.len(), str::is_empty)
 }
 
+/// The `ltlf2dfa` arguments that print the MTDFA of each stdin line in DOT.
+pub(super) const MTDFA_ARGS: [&str; 4] = ["--mtdfa-dot", "--translation=direct", "-F", "-"];
+
 /// [`implications`] under [`Semantics::Finite`]: one `ltlf2dfa` exec, with
-/// pair i proved when the i-th automaton has no accepting transition. A line
+/// pair i proved when the i-th automaton has no accepting terminal. A line
 /// that does not parse prints no automaton and makes `ltlf2dfa` exit 2, so
 /// it fails the whole batch.
 fn dfa_implications(pairs: &[(&Formula, &Formula)], limits: Limits) -> Result<Vec<bool>, String> {
@@ -93,25 +98,25 @@ fn dfa_implications(pairs: &[(&Formula, &Formula)], limits: Limits) -> Result<Ve
         return Ok(Vec::new());
     }
     let mut command = Command::new("ltlf2dfa");
-    command.args(["-Hl", "-F", "-"]);
+    // The MTDFA skips the conversion to an explicit automaton, which took
+    // most of the time on long formulas.
+    command.args(MTDFA_ARGS);
     let output = process::run(&mut command, &stdin(&lines)?, limits)
         .map_err(|e| format!("ltlf2dfa: {e}"))?;
     if output.status.code() != Some(0) {
         return Err(format!("ltlf2dfa: {}", output.stderr.trim()));
     }
-    parse_dfas(&output.stdout, pairs.len())
+    parse_mtdfas(&output.stdout, pairs.len())
 }
 
-/// Reads one single-line HOA automaton per pair, and marks a pair proved
-/// when its body has no acceptance mark `{…}`. The header holds the
-/// formula's name, which may contain braces, so only the body is read.
-fn parse_dfas(stdout: &str, n_pairs: usize) -> Result<Vec<bool>, String> {
-    let proved: Vec<bool> = (stdout.lines())
-        .map(|line| match line.split_once("--BODY--") {
-            Some((_, body)) => Ok(!body.contains('{')),
-            None => Err(format!("ltlf2dfa: unexpected output {line:?}")),
-        })
-        .collect::<Result<_, _>>()?;
+/// Reads one MTDFA in DOT per pair, and marks a pair proved when its
+/// automaton has no accepting terminal. `ltlf2dfa --mtdfa-dot` draws an
+/// accepting terminal, and the constant true, with `peripheries=2`, and
+/// prints only reachable states, so no mark means an empty language.
+pub(super) fn parse_mtdfas(stdout: &str, n_pairs: usize) -> Result<Vec<bool>, String> {
+    let proved: Vec<bool> = (mtdfa_blocks(stdout))
+        .map(|block| !block.contains("peripheries=2"))
+        .collect();
     if proved.len() != n_pairs {
         return Err(format!(
             "ltlf2dfa: {} automata for {n_pairs} pairs",
@@ -119,6 +124,11 @@ fn parse_dfas(stdout: &str, n_pairs: usize) -> Result<Vec<bool>, String> {
         ));
     }
     Ok(proved)
+}
+
+/// The DOT body of each MTDFA in `stdout`, in order.
+pub(super) fn mtdfa_blocks(stdout: &str) -> impl Iterator<Item = &str> {
+    stdout.split("digraph mtdfa").skip(1)
 }
 
 /// [`implications`], but a batch that fails is retried one pair per exec,
@@ -213,14 +223,14 @@ fn ltlfilt(
 }
 
 /// One line `(ψ) & !(φ)` per pair.
-fn pair_lines(pairs: &[(&Formula, &Formula)]) -> Vec<String> {
+pub(super) fn pair_lines(pairs: &[(&Formula, &Formula)]) -> Vec<String> {
     (pairs.iter())
         .map(|(psi, phi)| format!("({psi}) & !({phi})"))
         .collect()
 }
 
 /// The lines as stdin text, one per line.
-fn stdin(lines: &[String]) -> Result<String, String> {
+pub(super) fn stdin(lines: &[String]) -> Result<String, String> {
     let mut input = String::new();
     for line in lines {
         // A newline inside a quoted atom would split the line and shift
@@ -312,23 +322,19 @@ mod tests {
     }
 
     #[test]
-    fn a_dfa_without_acceptance_marks_proves_its_pair() {
-        let empty = "HOA: v1 name: \"a & !a\" States: 1 --BODY-- State: 0 --END--";
-        let some = "HOA: v1 name: \"Fa\" --BODY-- State: 0 [!0] 0 [0] 1 {0} --END--";
+    fn an_mtdfa_without_accepting_terminals_proves_its_pair() {
+        let empty = "digraph mtdfa {\n S0 [label=\"0\"];\n B0 [shape=square, label=\"0\"];\n S0 -> B0;\n}\n";
+        let some = "digraph mtdfa {\n S0 [label=\"0\"];\n B1 [shape=square, label=\"1\", peripheries=2];\n S0 -> B1;\n}\n";
         assert_eq!(
-            parse_dfas(&format!("{empty}\n{some}\n"), 2),
+            parse_mtdfas(&format!("{empty}{some}"), 2),
             Ok(vec![true, false])
         );
-        // Braces in the name are not acceptance marks.
-        let named = "HOA: v1 name: \"{a}\" --BODY-- State: 0 --END--";
-        assert_eq!(parse_dfas(named, 1), Ok(vec![true]));
     }
 
     #[test]
-    fn missing_or_unreadable_automata_are_an_error() {
-        assert!(parse_dfas("", 1).is_err());
-        assert!(parse_dfas("HOA: v1 --BODY-- --END--\n", 2).is_err());
-        assert!(parse_dfas("G a\n", 1).is_err());
+    fn missing_automata_are_an_error() {
+        assert!(parse_mtdfas("", 1).is_err());
+        assert!(parse_mtdfas("digraph mtdfa {}\n", 2).is_err());
     }
 
     #[test]

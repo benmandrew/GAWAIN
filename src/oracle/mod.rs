@@ -19,6 +19,7 @@ mod spot;
 pub mod tapaal;
 mod tiered;
 pub mod traces;
+mod witness;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ pub use lasso::LassoCache;
 pub(crate) use packed::{Packed, Program};
 pub use spot::{implications, implications_each, simplifications, syntactic_implications, ALIVE};
 pub use tiered::{Counters, Oracle};
+pub(crate) use witness::implications_with_witnesses;
 
 /// The atoms that hold at one position of a run.
 pub type Valuation = BTreeSet<Arc<str>>;

@@ -677,6 +677,23 @@ The version kept takes `MAXIMAL_BATCH` = 8 survivors per exec. Each batch is com
 
 The rule replaced φ ⇒ c on 2026-11-30. Under weakening mode every repair was a weakening, and φ ⇒ c kept the climb inside the weakenings. A repair that φ does not imply has no strengthening that φ implies, since c ⇒ r, so the old rule could never move it. The new rule asks that the step remove only behaviours φ also forbids. With c ⇒ r and (φ ∧ r) ⇒ c, φ ∧ c ≡ φ ∧ r, so φ & ¬c and φ & ¬r have the same count and the share is unchanged, and ¬φ & ¬c contains ¬φ & ¬r, so kept cannot fall ("Drift"). For a weakening r, φ ∧ r ≡ φ, so the rule reduces exactly to the old one. It has no tuning parameter, and it costs one Spot implication per candidate that holds, as before. `proofs/Gawain/Gating.lean` proves the equivalence and that a climbed c that M satisfies is a repair.
 
+**Cost under LTLf.** On the Nim, counter and random-conjunct trace sets the climb took most of the gate, because the last round of each climb tries every holding strengthening and none passes. A profile of Nim heaps=1 tokens=4 (64 traces, `tuned-climb`) found 71% of the pairs refuted on both questions, 28% proved on both (c ≡ r) and 1.3% steps. Three changes, all exact, cut that cost (2026-12). First, `ltlf2dfa` prints each MTDFA in DOT (`--mtdfa-dot --translation=direct`) instead of an explicit DFA, and a pair is proved when no terminal is accepting, which is about three times faster per pair with the same verdicts. Second, a refuted φ ∧ r ⇒ c gives four words of φ ∧ r ∧ ¬c, drawn from the MTDFA already printed (`oracle::witness`). Every step keeps φ ∧ c ≡ φ ∧ r, so φ ∧ r is fixed along a climb and each word refutes later candidates of the same climb that fail on it, with no exec; a word also serves another climb when it satisfies that climb's φ ∧ r. Third, the holders left ask r ⇒ c first, which has no φ in it and is cheaper, and a proof (c ≡ r) settles the candidate; only the rest ask φ ∧ r ⇒ c. A word only refutes, so every step is still proved by Spot, and the climb takes the same steps. Under LTL both pairs of a holder still go in one batch. The JSON adds `climb_refuted`, the holders a word refuted.
+
+Seed 1, against the MTDFA alone (climb wall in seconds, pairs sent to Spot; up to ten runs shared ten cores). The repairs were identical on every run, so no strength comparison was needed.
+
+| Instance, arm | Before | After |
+|---|---|---|
+| Nim heaps=1 tokens=4, 64 traces, `climb-only` | 215 s, 29,060 | 59 s, 4,429 |
+| Nim heaps=2 tokens=2, `climb-only` | 300 s, 42,854 | 84 s, 6,279 |
+| SingleCounter 4_5_16, `tuned-climb` | 248 s, 56,836 | 126 s, 15,328 |
+| DoubleCounter 2_20_32, `tuned-climb` | 141 s, 19,326 | 11 s, 1,199 |
+| Random_Conjuncts 11/13, `tuned-climb` | 209 s, 54,266 | 80 s, 16,530 |
+| Subword 11, `tuned-climb` | 39 s, 11,588 | 13 s, 2,566 |
+| Six fast trace instances, both arms | 0.3–60 s | 1.2–3× faster |
+| rers2016-101-p2, abp4 (LTL) | 15 s | unchanged |
+
+The words refute about 99% of the pairs that fail both questions, from a few hundred words a run. What remains is mostly the c ≡ r pairs, one each (14,360 on SingleCounter). Asking r ⇒ c first without the words was slower on Nim (229 s), and asking φ ∧ r ⇒ c first (r ⇒ c only for the holders that pass) gained 13% at most. A larger batch per exec (32 or 128 holders) gained 15% on SingleCounter, about what it spent checking past the first pass, so the batch stays at 8.
+
 ## Left out of PEREDUR
 
 | PEREDUR piece | Why it is not here |
