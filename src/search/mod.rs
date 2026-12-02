@@ -39,7 +39,10 @@ pub use rng::Rng;
 use crate::count::{Counter, Drift};
 use crate::ltl::{BinaryOp, CanonicalMemo, Formula, Node, UnaryOp};
 use crate::oracle::process::Limits;
-use crate::oracle::{implications_each, simplifications, Backend, Oracle, Semantics, Verdict};
+use crate::oracle::{
+    implications_each, implications_with_witnesses, simplifications, Backend, Oracle, Packed,
+    Program, Semantics, Verdict,
+};
 
 /// The chance that an offspring is mutated, PEREDUR's `mutation_rate`.
 const MUTATION_RATE: f64 = 1.0;
@@ -753,6 +756,9 @@ pub struct ClimbCounts {
     pub checked: u64,
     /// Implication pairs sent to Spot.
     pub pairs: u64,
+    /// Holding strengthenings refuted by a stored witness word, with no
+    /// pair sent to Spot (LTLf only).
+    pub refuted: u64,
 }
 
 /// The most strengthenings one repair's climb takes. Each step is strict,
@@ -782,6 +788,18 @@ const CLIMB_BATCH: usize = 8;
 /// validity check is needed. The tops are scored by `counter` and join the
 /// repairs, and the gate's maximality step runs again over both, before
 /// the vacuity flags and the simplified forms.
+///
+/// Under LTLf the climb decides the same pairs more cheaply, with the same
+/// result. Since every step keeps φ ∧ c ≡ φ ∧ r, φ ∧ r is fixed along one
+/// climb. Each pair φ ∧ r ⇒ c that Spot refutes gives a few words of
+/// φ ∧ r ∧ ¬c (`oracle::witness`), and a later holder that
+/// fails on any stored word of φ ∧ r is refuted without Spot. A word found
+/// in one climb serves another wherever it satisfies that climb's φ ∧ r.
+/// The holders left go to Spot as r ⇒ c first: c implies r, so a proof
+/// means c ≡ r and ends there, and that pair is the cheaper, without φ.
+/// Only the rest ask φ ∧ r ⇒ c. A word only refutes, so every pass is
+/// still proved by Spot. Under LTL both pairs of a holder go in one batch,
+/// as before. See "The output climb" in `docs/dev/search.md`.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_climbed<B: Backend>(
     phi: &Formula,
@@ -792,6 +810,26 @@ pub fn gate_climbed<B: Backend>(
     rules: RuleSet,
     limits: Limits,
     pruning: Limits,
+) -> (Gate, ClimbCounts) {
+    gate_climbed_with(
+        phi, population, invariant, oracle, counter, rules, limits, pruning, true,
+    )
+}
+
+/// [`gate_climbed`], with the LTLf witness tier and the r ⇒ c-first order
+/// off when `witnesses` is false, which is the plain path the tests
+/// compare against.
+#[allow(clippy::too_many_arguments)]
+fn gate_climbed_with<B: Backend>(
+    phi: &Formula,
+    population: &[Scored],
+    invariant: &Formula,
+    oracle: &mut Oracle<B>,
+    counter: &mut Counter,
+    rules: RuleSet,
+    limits: Limits,
+    pruning: Limits,
+    witnesses: bool,
 ) -> (Gate, ClimbCounts) {
     let mut gate = Gate::default();
     let semantics = oracle.semantics();
@@ -818,10 +856,33 @@ pub fn gate_climbed<B: Backend>(
         .collect();
     let mut counts = ClimbCounts::default();
     let mut tops: Vec<Formula> = Vec::new();
+    let witnesses = witnesses && semantics == Semantics::Finite;
+    // Every atom a candidate can hold: φ's, which the literals add, and
+    // the repairs'.
+    let atoms: Vec<Arc<str>> = (repairs.iter())
+        .fold(phi.atoms(), |mut atoms, r| {
+            atoms.extend(r.formula.atoms());
+            atoms
+        })
+        .into_iter()
+        .collect();
+    let mut found: Vec<Packed> = Vec::new();
+    let mut stack = Vec::new();
+    let mut rng = 0x5EED;
     for repair in &repairs {
         let mut current = repair.formula.clone();
+        let both = Formula::binary(BinaryOp::And, phi.clone(), current.clone());
+        // The stored words of φ ∧ r, which stays fixed along this climb.
+        let mut words: Vec<Packed> = if witnesses {
+            let program = Program::new(&both, &atoms);
+            (found.iter())
+                .filter(|w| program.satisfies(w, &mut stack))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         for _ in 0..MAX_CLIMB_STEPS {
-            let both = Formula::binary(BinaryOp::And, phi.clone(), current.clone());
             let mut memo = CanonicalMemo::default();
             let outcomes: Vec<Formula> = literals
                 .iter()
@@ -842,23 +903,54 @@ pub fn gate_climbed<B: Backend>(
             for (i, (_, c)) in fresh.iter().enumerate() {
                 counts.checked += 1;
                 if matches!(oracle.check(c), Verdict::Holds) {
-                    holding.push(c);
+                    if refutes(&words, c, &atoms, &mut stack) {
+                        counts.refuted += 1;
+                    } else {
+                        holding.push(c);
+                    }
                 }
                 if holding.is_empty() || holding.len() < CLIMB_BATCH && i + 1 < fresh.len() {
                     continue;
                 }
-                let pairs: Vec<(&Formula, &Formula)> = holding
-                    .iter()
-                    .flat_map(|&c| [(&both, c), (&current, c)])
-                    .collect();
-                counts.pairs += pairs.len() as u64;
-                let (proved, error) = implications_each(&pairs, semantics, limits);
-                gate.errors.extend(error);
-                best = holding
-                    .iter()
-                    .zip(proved.chunks(2))
-                    .find(|(_, proved)| proved[0] && !proved[1])
-                    .map(|(&c, _)| c.clone());
+                best = if witnesses {
+                    let mut ask = Asker {
+                        semantics,
+                        limits,
+                        atoms: &atoms,
+                        rng: &mut rng,
+                        counts: &mut counts,
+                        errors: &mut gate.errors,
+                    };
+                    // r ⇒ c proved means c ≡ r, which is no step.
+                    let pairs: Vec<(&Formula, &Formula)> =
+                        holding.iter().map(|&c| (&current, c)).collect();
+                    let (equivalent, _) = ask.pairs(&pairs, false);
+                    let strict: Vec<&Formula> = (holding.iter().zip(&equivalent))
+                        .filter(|(_, &e)| !e)
+                        .map(|(&c, _)| c)
+                        .collect();
+                    let pairs: Vec<(&Formula, &Formula)> =
+                        strict.iter().map(|&c| (&both, c)).collect();
+                    let (proved, new) = ask.pairs(&pairs, true);
+                    words.extend(new.iter().cloned());
+                    found.extend(new);
+                    (strict.iter().zip(&proved))
+                        .find(|(_, &p)| p)
+                        .map(|(&c, _)| c.clone())
+                } else {
+                    let pairs: Vec<(&Formula, &Formula)> = holding
+                        .iter()
+                        .flat_map(|&c| [(&both, c), (&current, c)])
+                        .collect();
+                    counts.pairs += pairs.len() as u64;
+                    let (proved, error) = implications_each(&pairs, semantics, limits);
+                    gate.errors.extend(error);
+                    holding
+                        .iter()
+                        .zip(proved.chunks(2))
+                        .find(|(_, proved)| proved[0] && !proved[1])
+                        .map(|(&c, _)| c.clone())
+                };
                 if best.is_some() {
                     break;
                 }
@@ -891,6 +983,47 @@ pub fn gate_climbed<B: Backend>(
     );
     finish(&mut gate, oracle, limits);
     (gate, counts)
+}
+
+/// Whether `c` fails on one of `words`, so that the formula the words
+/// satisfy does not imply it. No word proves anything.
+fn refutes(words: &[Packed], c: &Formula, atoms: &[Arc<str>], stack: &mut Vec<u64>) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let program = Program::new(c, atoms);
+    words.iter().any(|w| !program.satisfies(w, stack))
+}
+
+/// The climb's LTLf Spot calls, which collect witness words.
+struct Asker<'a> {
+    semantics: Semantics,
+    limits: Limits,
+    atoms: &'a [Arc<str>],
+    rng: &'a mut u64,
+    counts: &'a mut ClimbCounts,
+    errors: &'a mut Vec<String>,
+}
+
+impl Asker<'_> {
+    /// Decides `pairs`, with the witness words of the refuted ones when
+    /// `witness` is set. A batch that fails is retried one pair per exec,
+    /// with no words, as [`implications_each`] does.
+    fn pairs(&mut self, pairs: &[(&Formula, &Formula)], witness: bool) -> (Vec<bool>, Vec<Packed>) {
+        if pairs.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        self.counts.pairs += pairs.len() as u64;
+        let wanted = vec![witness; pairs.len()];
+        match implications_with_witnesses(pairs, &wanted, self.atoms, self.rng, self.limits) {
+            Ok(answer) => answer,
+            Err(_) => {
+                let (proved, error) = implications_each(pairs, self.semantics, self.limits);
+                self.errors.extend(error);
+                (proved, Vec::new())
+            }
+        }
+    }
 }
 
 /// The gate's two Spot steps: the distinct holders of `population` that
@@ -1019,6 +1152,94 @@ mod tests {
     use super::*;
     use crate::ltl::tests::f;
     use crate::oracle::{Lasso, Valuation, Words};
+
+    #[test]
+    fn the_ltlf_climb_with_witnesses_reports_the_plain_climbs_repairs() {
+        let found = std::process::Command::new("ltlf2dfa")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !found {
+            eprintln!("skipping the LTLf climb test: ltlf2dfa not on PATH");
+            return;
+        }
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(60),
+            memory_bytes: 1 << 31,
+        };
+        // b holds everywhere and a and c vary, so φ = G a & G b fails,
+        // and weakenings of φ such as F b climb back towards G b.
+        let traces = "semantics finite\natoms a b c\n\
+                      + 110 011 111 010 111\n\
+                      + 011 111 110 011\n\
+                      + 111 010 110\n";
+        let phi = f("G a & G b");
+        let population: Vec<Scored> = ["F b", "F (a & b)", "G b | F !a", "a U b"]
+            .into_iter()
+            .map(|text| {
+                let formula = f(text);
+                let similarity = formula.syntactic_similarity(&phi);
+                Scored {
+                    formula,
+                    objectives: vec![1.0, similarity, similarity],
+                }
+            })
+            .collect();
+        let run = |witnesses: bool| {
+            let set = crate::oracle::traces::TraceSet::parse(traces).unwrap();
+            let mut oracle = Oracle::new(set, Words::sample(["a", "b", "c"], 1), limits);
+            let mut counter = Counter::new(&phi, Semantics::Finite, limits);
+            let (gate, counts) = gate_climbed_with(
+                &phi,
+                &population,
+                &Formula::tt(),
+                &mut oracle,
+                &mut counter,
+                RuleSet::Peredur,
+                limits,
+                limits,
+                witnesses,
+            );
+            assert!(gate.errors.is_empty(), "{:?}", gate.errors);
+            let repairs: Vec<Formula> = gate.repairs.iter().map(|r| r.formula.clone()).collect();
+            (repairs, counts)
+        };
+        let (plain, plain_counts) = run(false);
+        let (tiered, counts) = run(true);
+        eprintln!("plain {plain_counts:?}\ntiered {counts:?}\n{plain:?}");
+        assert_eq!(tiered, plain);
+        assert_eq!(counts.steps, plain_counts.steps);
+        assert!(counts.steps >= 1, "{counts:?}");
+        assert_eq!(plain_counts.refuted, 0);
+        assert!(counts.refuted >= 1, "{counts:?}");
+        assert!(
+            counts.pairs < plain_counts.pairs,
+            "{counts:?} {plain_counts:?}"
+        );
+    }
+
+    #[test]
+    fn a_stored_word_refutes_only_what_fails_on_it() {
+        let atoms: Vec<Arc<str>> = ["a", "b"].into_iter().map(Arc::from).collect();
+        // a then b: one word of a & X b.
+        let word = Packed::from_words(2, 2, vec![0b01, 0b10]);
+        let mut stack = Vec::new();
+        assert!(refutes(
+            std::slice::from_ref(&word),
+            &f("G a"),
+            &atoms,
+            &mut stack
+        ));
+        assert!(!refutes(
+            std::slice::from_ref(&word),
+            &f("F b"),
+            &atoms,
+            &mut stack
+        ));
+        // With no word nothing is refuted, and nothing is ever proved: the
+        // pair goes to Spot.
+        assert!(!refutes(&[], &f("G a"), &atoms, &mut stack));
+    }
 
     #[test]
     fn the_incremental_maximal_set_matches_every_pair() {
