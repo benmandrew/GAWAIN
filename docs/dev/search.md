@@ -662,6 +662,33 @@ In repair mode random mutation beats the GA on strength, but in 492 of the 496 c
 
 **`--archive on`** (`Params::archive`, GA only) keeps every distinct holder (status 1, past the validity filter, up to `canonical()`) that the run scores, φ included when it holds, as random search keeps its archive. At the end the final population is pooled with the archive and cut to P by the same `select` that cuts random search's archive, and the gate runs on the result as before. Demotion does not apply to this last cut. The archive does not feed parents: it changes only what reaches the gate, so the run, its random stream and its budget of 1 + G × P bred candidates are those of the run without it, and a comparison with `tuned` isolates the end-of-run pool. The archive is kept whether or not the flag pools it, so `archive_size` is reported for every GA run; for random search it is the number of holders in its archive. The unit test `the_archive_and_the_axes_keep_the_budget` checks that the run with the archive breeds and scores exactly what the run without it does.
 
+## Crowding
+
+The archive of "Axes and archive" changes only what reaches the gate, and alone it gave no gain over `tuned` (net subsumption +0.045, not significant after Holm). So the GA's population itself collapses during the run: it reaches fewer distinct holders than random mutation, and pooling them at the end cannot recover what the run never visited.
+
+**`--semantic-dedup on`** (`Params::semantic_dedup`, GA only, off by default) keeps one member per *semantic class* at each selection, the final cut of `--archive on` included. Two members share a class when their objectives agree, bit for bit, at every index but syntactic similarity. Equivalent formulas have equal counts, so they share a class; two that are not equivalent share one only when their counts agree to the last bit. The member most similar to φ (the first on a tie) represents its class and is ranked by the crowded-comparison order among the representatives alone. The other members follow, in their own crowded order, on fronts below every representative, so they fill only slots that no class would take. This is the removal of overlapping solutions of Nojima, Narukawa, Kaige and Ishibuchi (EMO 2005), applied to the semantic objectives only, and a form of the semantic diversity of genetic programming (Vanneschi, Castelli and Silva, GPEM 2014). The gate keeps one repair per equivalence class anyway, so a second member of a class spends a slot on nothing the gate can report. Breeding and the budget are unchanged; the unit test `the_archive_and_the_axes_keep_the_budget` checks that a run with it still breeds 1 + G × P. `bench/graded_run.py` runs it as `tuned-dedup` and `tuned-axes-dedup`, and `search_bench` writes `"semantic_dedup"` on each JSON line.
+
+### The screen
+
+Three fixes were screened on 25 of the 100 model instances (every family, two slow MCC and RERS instances among them), seeds 1 to 3, at 30 × 40 unless stated, on av2 and av3. Each was compared with its random-mutation twin by `bench/graded_stats.py` and by per-instance spread: *distinct* is the number of distinct repairs over the seeds, *maximal* the size of the pooled maximal set. `tuned` against `mutation-tuned` on the same subset and seeds is the reference.
+
+- **Parents from the archive** (`--archive-parents 0.5 --archive on`, commit `c7d3aee`): each slot bred, at rate 0.5, from a holder drawn uniformly from the archive, as ε-MOEA (Deb, Mohan and Mishra 2005) draws one parent from its archive. It did not help, and it was removed.
+- **A wider population at the same budget** (15 × 80, both arms, from `72a533b`): `--budget GxP` breeds 1 + G × P, so 15 × 80 breeds what 30 × 40 does. It closes most of the spread gap but loses strength.
+- **Semantic deduplication** (`tuned-dedup`, `c7d3aee`).
+
+| Arm (against its twin) | Distinct, HL (p) | Maximal, HL (p) | Net subsumption, HL (p) | Two-axis net, HL (p) | Share, HL (p) | Kept, HL (p) |
+|---|---|---|---|---|---|---|
+| `tuned` (reference) | −3.5 (0.028) | −4.5 (0.0002) | −0.03 (0.64) | +0.12 (0.16) | −0.018 (0.048) | +0.010 (0.067) |
+| `tuned-feed` | −3.0 (0.34) | −5.5 (0.026) | −0.16 (0.024) | +0.12 (0.078) | −0.027 (0.0001) | −0.001 (0.77) |
+| `tuned` at 15 × 80 | −0.75 (0.87) | −2.0 (0.19) | −0.21 (0.012) | +0.02 (0.75) | −0.027 (0.044) | −0.013 (0.62) |
+| `tuned-dedup` | +7.0 (0.003) | −2.0 (0.21) | −0.12 (0.21) | +0.06 (0.64) | +0.019 (0.46) | +0.016 (0.029) |
+
+HL is the Hodges-Lehmann shift of arm minus twin over the 25 instances, with the exact signed-rank p. Share and kept are per-instance medians over the pooled repairs; a lower share is closer to φ. The two-axis net counts a repair as beaten only by a strictly stronger one at no greater share.
+
+Semantic deduplication is the only fix that reverses the distinct-repair gap (45 against mutation's 42 per instance, higher on 18 of 25) and it gives 3 more repairs per run. It halves the maximal-set gap, and the remaining −2 is not significant. Its repairs keep more of φ's rejections than mutation's, at no significant cost in share. Feeding the archive back made the population collapse no less and drift further from φ. The wider population helps spread but trades strength for it.
+
+The confirmation of `tuned-dedup` and `tuned-axes-dedup` on the 100 instances at five seeds is pending.
+
 ## Incremental maximality
 
 The maximality step first asked Spot about every ordered pair of survivors, n(n − 1) pairs in one `ltlfilt` exec. Repair mode sends far more survivors to it, so the step now grows the maximal set incrementally (`search::maximal_set`). It runs once, over every survivor ("Repair mode"); the measurements below ran it within each class. Each candidate is compared with the current maximal set only, and a candidate that a member dominates never meets the rest. With exact verdicts the result is the same, since dominance, like implication before it, is a strict partial order ("The front of strength and closeness").

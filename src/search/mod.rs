@@ -16,7 +16,9 @@
 //! filters and scores, with each parent drawn uniformly from every
 //! candidate kept so far, and one NSGA-II cut at the end.
 //! [`Params::archive`] gives the genetic search an archive of every holder
-//! it sees, pooled with the final population before the same cut.
+//! it sees, pooled with the final population before the same cut, and
+//! [`Params::semantic_dedup`] keeps one member per semantic class at each
+//! selection, against the population's crowding.
 //!
 //! Three of PEREDUR's order-directed features are opt-in arms here, each off
 //! by default: [`Steering::Gated`] picks the monotone direction from the
@@ -97,6 +99,11 @@ pub struct Params {
     /// distinct holders seen during the run, before one last [`select`].
     /// [`random_search`] always cuts its own archive, so it ignores this.
     pub archive: bool,
+    /// Whether [`search`]'s selection keeps one member per semantic class,
+    /// the members whose objectives agree on every index but
+    /// [`SIMILARITY`], and ranks the others after every class's best, the
+    /// member most similar to φ. [`random_search`] ignores this.
+    pub semantic_dedup: bool,
 }
 
 impl Params {
@@ -113,6 +120,7 @@ impl Params {
             rules: RuleSet::Peredur,
             demotion: false,
             archive: false,
+            semantic_dedup: false,
         }
     }
 }
@@ -291,10 +299,11 @@ fn pool_archive(
     archive: &[Scored],
     size: usize,
     status: Status,
+    semantic_dedup: bool,
 ) -> Vec<Scored> {
     let mut pool = population;
     pool.extend_from_slice(archive);
-    select(pool, size, status)
+    select_with(pool, size, status, None, semantic_dedup)
 }
 
 /// Runs the search from `phi` and returns the final population, best first,
@@ -339,6 +348,7 @@ pub fn search<B: Backend>(
             params.population,
             params.status,
             demoter.as_mut(),
+            params.semantic_dedup,
         );
         for _ in 0..params.generations {
             let parents: Vec<&Scored> = population.iter().collect();
@@ -355,6 +365,7 @@ pub fn search<B: Backend>(
                 params.population,
                 params.status,
                 demoter.as_mut(),
+                params.semantic_dedup,
             );
         }
         (population, budget)
@@ -369,6 +380,7 @@ pub fn search<B: Backend>(
             &archive.members,
             params.population,
             params.status,
+            params.semantic_dedup,
         )
     } else {
         population
@@ -581,7 +593,7 @@ pub fn invariant(groups: &[Vec<Arc<str>>]) -> Formula {
 /// holders fill the rest; a pool short of either kind leaves its slots to
 /// the other.
 pub fn select(pool: Vec<Scored>, size: usize, status: Status) -> Vec<Scored> {
-    select_with(pool, size, status, None)
+    select_with(pool, size, status, None, false)
 }
 
 /// [`select`], with each distinct holder that `demoter` finds strictly
@@ -593,18 +605,19 @@ fn select_with(
     size: usize,
     status: Status,
     demoter: Option<&mut Demoter>,
+    semantic_dedup: bool,
 ) -> Vec<Scored> {
     let mut seen = HashSet::new();
     let distinct: Vec<Scored> = pool
         .into_iter()
         .filter(|s| seen.insert(s.formula.canonical()))
         .collect();
-    let objectives: Vec<Vec<f64>> = distinct.iter().map(|s| s.objectives.clone()).collect();
-    let feasible: Vec<bool> = (distinct.iter())
-        .map(|s| !status.feasible_first() || s.holds())
-        .collect();
-    let demoted = demoter.map_or_else(Vec::new, |d| d.demoted(&distinct));
-    let (order, ranks) = nsga2::crowded_order(&objectives, &feasible, &demoted);
+    let (distinct, order, ranks) = if semantic_dedup {
+        select_semantic(distinct, status, demoter)
+    } else {
+        let (order, ranks) = crowded(&distinct, status, demoter);
+        (distinct, order, ranks)
+    };
     if order.len() >= size {
         // Fronts never mix the two kinds, so each kind's part of `order`
         // is its own crowded order.
@@ -631,6 +644,72 @@ fn select_with(
         .zip(copies)
         .flat_map(|(&i, n)| std::iter::repeat_n(distinct[i].clone(), n))
         .collect()
+}
+
+/// The crowded-comparison order of `members` and their fronts, with each
+/// holder that `demoter` finds strictly implied by another moved one front
+/// down.
+fn crowded(
+    members: &[Scored],
+    status: Status,
+    demoter: Option<&mut Demoter>,
+) -> (Vec<usize>, Vec<usize>) {
+    let objectives: Vec<Vec<f64>> = members.iter().map(|s| s.objectives.clone()).collect();
+    let feasible: Vec<bool> = (members.iter())
+        .map(|s| !status.feasible_first() || s.holds())
+        .collect();
+    let demoted = demoter.map_or_else(Vec::new, |d| d.demoted(members));
+    nsga2::crowded_order(&objectives, &feasible, &demoted)
+}
+
+/// The semantic class of a member: its objectives at every index but
+/// [`SIMILARITY`], by bit pattern. Equivalent candidates have equal counts,
+/// so they share a class; two that are not equivalent share one only when
+/// their counts agree to the last bit.
+fn semantic_class(member: &Scored) -> Vec<u64> {
+    (member.objectives.iter().enumerate())
+        .filter(|&(i, _)| i != SIMILARITY)
+        .map(|(_, v)| v.to_bits())
+        .collect()
+}
+
+/// The order of [`Params::semantic_dedup`], after the removal of
+/// overlapping solutions of Nojima et al. (2005): the best member of each
+/// [`semantic_class`], the one most similar to φ (the first on a tie), is
+/// ranked by the crowded-comparison order among the class bests alone, and
+/// the other members follow, in their own crowded order, on fronts below
+/// every class best. Returns the members reordered as class bests then the
+/// rest, the order as indices into them, and each one's front. Demotion
+/// applies to the class bests only.
+fn select_semantic(
+    distinct: Vec<Scored>,
+    status: Status,
+    demoter: Option<&mut Demoter>,
+) -> (Vec<Scored>, Vec<usize>, Vec<usize>) {
+    let mut best: HashMap<Vec<u64>, usize> = HashMap::new();
+    for (i, member) in distinct.iter().enumerate() {
+        let slot = best.entry(semantic_class(member)).or_insert(i);
+        if member.objectives[SIMILARITY] > distinct[*slot].objectives[SIMILARITY] {
+            *slot = i;
+        }
+    }
+    let first: HashSet<usize> = best.into_values().collect();
+    let mut bests = Vec::with_capacity(first.len());
+    let mut rest = Vec::new();
+    for (i, member) in distinct.into_iter().enumerate() {
+        if first.contains(&i) {
+            bests.push(member);
+        } else {
+            rest.push(member);
+        }
+    }
+    let (mut order, mut ranks) = crowded(&bests, status, demoter);
+    let below = ranks.iter().max().map_or(0, |&r| r + 1);
+    let (rest_order, rest_ranks) = crowded(&rest, status, None);
+    order.extend(rest_order.into_iter().map(|i| i + bests.len()));
+    ranks.extend(rest_ranks.into_iter().map(|r| r + below));
+    let members = [bests, rest].concat();
+    (members, order, ranks)
 }
 
 /// A reported repair.
@@ -1836,7 +1915,7 @@ mod tests {
         ];
         let archive = vec![scored("F b", 1.0, 0.2), scored("G b", 1.0, 0.6)];
         for size in [1, 2, 3, 5] {
-            let pooled = pool_archive(population.clone(), &archive, size, Status::Binary);
+            let pooled = pool_archive(population.clone(), &archive, size, Status::Binary, false);
             let mut pool = population.clone();
             pool.extend(archive.clone());
             let names =
@@ -1869,16 +1948,11 @@ mod tests {
                       + 011 111 110 011\n\
                       + 111 010 110\n";
         let phi = f("G a & G b");
-        let run = |archive: bool, objectives: Objectives| {
+        let run_with = |params: Params, objectives: Objectives| {
             let set = crate::oracle::traces::TraceSet::parse(traces).unwrap();
             let mut oracle = Oracle::memo_only(set);
             let mut counter =
                 Counter::new(&phi, Semantics::Finite, limits).with_objectives(objectives);
-            let params = Params {
-                status: Status::Binary,
-                archive,
-                ..Params::new(4, 6)
-            };
             search(
                 &phi,
                 &mut oracle,
@@ -1888,6 +1962,13 @@ mod tests {
                 limits,
                 &mut Rng::new(7),
             )
+        };
+        let base = Params {
+            status: Status::Binary,
+            ..Params::new(4, 6)
+        };
+        let run = |archive: bool, objectives: Objectives| {
+            run_with(Params { archive, ..base }, objectives)
         };
         let (plain, _, plain_budget) = run(false, Objectives::Semantic);
         let (pooled, _, budget) = run(true, Objectives::Semantic);
@@ -1912,5 +1993,56 @@ mod tests {
         if let Some(phi) = axes.iter().find(|s| s.formula == phi) {
             assert_eq!(phi.objectives[CLOSENESS], 1.0);
         }
+        // Semantic deduplication changes which candidates breed, not how
+        // many.
+        for objectives in [Objectives::Semantic, Objectives::Axes] {
+            let tweaked = Params {
+                semantic_dedup: true,
+                ..base
+            };
+            let (population, _, budget) = run_with(tweaked, objectives);
+            assert_eq!(budget.bred, 1 + 4 * 6);
+            assert_eq!(population.len(), 6);
+        }
+    }
+
+    #[test]
+    fn semantic_dedup_ranks_one_member_per_class_first() {
+        let member = |text: &str, status: f64, similarity: f64, semantic: f64| Scored {
+            formula: f(text),
+            objectives: vec![status, similarity, semantic],
+        };
+        // `F b` and `F (b | a & b)` share a class, so the less similar one
+        // goes below `G b`, which plain selection would cut.
+        let pool = || {
+            vec![
+                member("F (b | a & b)", 1.0, 0.3, 0.5),
+                member("F b", 1.0, 0.4, 0.5),
+                member("G b", 1.0, 0.2, 0.4),
+            ]
+        };
+        let names = |p: Vec<Scored>| -> Vec<String> {
+            let mut v: Vec<String> = p.iter().map(|s| s.formula.to_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            names(select_with(pool(), 2, Status::Binary, None, true)),
+            names(vec![
+                member("F b", 1.0, 0.0, 0.0),
+                member("G b", 1.0, 0.0, 0.0)
+            ])
+        );
+        assert_eq!(
+            names(select_with(pool(), 2, Status::Binary, None, false)),
+            names(vec![
+                member("F (b | a & b)", 1.0, 0.0, 0.0),
+                member("F b", 1.0, 0.0, 0.0)
+            ])
+        );
+        // Short of distinct members, the class's other member fills a slot.
+        let filled = select_with(pool(), 4, Status::Binary, None, true);
+        assert_eq!(filled.len(), 4);
+        assert!(filled.iter().any(|s| s.formula == f("F (b | a & b)")));
     }
 }
