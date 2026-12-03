@@ -17,6 +17,7 @@
 //! candidate kept so far, and one NSGA-II cut at the end.
 //! [`Params::archive`] gives the genetic search an archive of every holder
 //! it sees, pooled with the final population before the same cut, and
+//! [`Params::archive_parents`] lets that archive breed.
 //! [`Params::semantic_dedup`] keeps one member per semantic class at each
 //! selection, against the population's crowding.
 //!
@@ -99,6 +100,11 @@ pub struct Params {
     /// distinct holders seen during the run, before one last [`select`].
     /// [`random_search`] always cuts its own archive, so it ignores this.
     pub archive: bool,
+    /// The chance that a slot of [`search`] breeds from a holder drawn
+    /// uniformly from its archive instead of from the slot's own member, in
+    /// [0, 1], as ε-MOEA draws one parent from its archive. At 0 the archive
+    /// breeds nothing and no draw is made. [`random_search`] ignores this.
+    pub archive_parents: f64,
     /// Whether [`search`]'s selection keeps one member per semantic class,
     /// the members whose objectives agree on every index but
     /// [`SIMILARITY`], and ranks the others after every class's best, the
@@ -120,6 +126,7 @@ impl Params {
             rules: RuleSet::Peredur,
             demotion: false,
             archive: false,
+            archive_parents: 0.0,
             semantic_dedup: false,
         }
     }
@@ -351,7 +358,15 @@ pub fn search<B: Backend>(
             params.semantic_dedup,
         );
         for _ in 0..params.generations {
-            let parents: Vec<&Scored> = population.iter().collect();
+            let parents: Vec<&Scored> = (population.iter())
+                .map(|member| {
+                    if archive.members.is_empty() || !rng.chance(params.archive_parents) {
+                        return member;
+                    }
+                    let drawn = rng.below(archive.members.len());
+                    &archive.members[drawn]
+                })
+                .collect();
             let offspring = filter(breed(&parents, &population, &atoms, &params, rng), phi);
             budget.bred += parents.len();
             budget.scored += offspring.len();
@@ -1993,10 +2008,11 @@ mod tests {
         if let Some(phi) = axes.iter().find(|s| s.formula == phi) {
             assert_eq!(phi.objectives[CLOSENESS], 1.0);
         }
-        // Semantic deduplication changes which candidates breed, not how
-        // many.
+        // Parents from the archive and semantic deduplication change which
+        // candidates breed, not how many.
         for objectives in [Objectives::Semantic, Objectives::Axes] {
             let tweaked = Params {
+                archive_parents: 0.5,
                 semantic_dedup: true,
                 ..base
             };
