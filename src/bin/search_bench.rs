@@ -14,7 +14,7 @@
 //!     [--crossover-rate R] [--monotone-share R]
 //!     [--monotone-direction both|weaken|gated] [--rules peredur|ordered]
 //!     [--demotion off|on] [--climb off|on] [--archive off|on]
-//!     [--archive-parents R] [--semantic-dedup off|on]
+//!     [--semantic-dedup off|on]
 //!     [--abstraction on|off] [--log-queries PATH]
 //! ```
 //!
@@ -62,10 +62,8 @@
 //! maximality step ([`gate_climbed`]); both are off by default.
 //! `--archive on` pools the genetic search's final population with every
 //! distinct holder it saw before the last cut ([`Params::archive`]).
-//! `--archive-parents R`, in [0, 1], breeds each slot from a holder drawn
-//! from that archive at rate R ([`Params::archive_parents`], default 0),
-//! and `--semantic-dedup on` keeps one member per semantic class at
-//! selection ([`Params::semantic_dedup`]); both are for `--search ga`.
+//! `--semantic-dedup on` keeps one member per semantic class at selection
+//! ([`Params::semantic_dedup`]), for `--search ga` only.
 //! `explicit` puts a localisation abstraction in front of the structure
 //! ([`Abstraction`]), which keeps every verdict and adds its counts to the
 //! JSON line; `--abstraction off` leaves it out, and the flag is for
@@ -104,7 +102,7 @@ use gawain::search::{
     Status, Steering,
 };
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--archive-parents R] [--semantic-dedup off|on] [--abstraction on|off] [--log-queries PATH]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--semantic-dedup off|on] [--abstraction on|off] [--log-queries PATH]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -146,7 +144,6 @@ struct Args {
     demotion: bool,
     climb: bool,
     archive: bool,
-    archive_parents: f64,
     semantic_dedup: bool,
     abstraction: Option<bool>,
     log_queries: Option<String>,
@@ -254,7 +251,6 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--log-queries" => args.log_queries = Some(value.clone()),
-            "--archive-parents" => args.archive_parents = rate()?,
             "--demotion" | "--climb" | "--archive" | "--semantic-dedup" => {
                 let on = match value.as_str() {
                     "on" => true,
@@ -306,8 +302,8 @@ fn parse_args() -> Result<Args, String> {
     if args.archive && args.random {
         return Err("--archive on needs --search ga".into());
     }
-    if (args.archive_parents > 0.0 || args.semantic_dedup) && args.random {
-        return Err("--archive-parents and --semantic-dedup need --search ga".into());
+    if args.semantic_dedup && args.random {
+        return Err("--semantic-dedup on needs --search ga".into());
     }
     if args.abstraction.is_some() && args.backend != "explicit" {
         return Err(format!(
@@ -470,11 +466,6 @@ fn search_on<B: Backend>(
     };
     field(&mut out, "objectives", &json(objectives));
     field(&mut out, "archive", &args.archive.to_string());
-    field(
-        &mut out,
-        "archive_parents",
-        &args.archive_parents.to_string(),
-    );
     field(&mut out, "semantic_dedup", &args.semantic_dedup.to_string());
     let class = match classify(&phi, &mut oracle) {
         Instance::Satisfied => "satisfied".to_string(),
@@ -518,7 +509,6 @@ fn search_on<B: Backend>(
             rules: args.rules,
             demotion: args.demotion,
             archive: args.archive,
-            archive_parents: args.archive_parents,
             semantic_dedup: args.semantic_dedup,
             ..Params::new(args.generations, args.population)
         };
