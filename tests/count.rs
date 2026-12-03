@@ -210,6 +210,66 @@ fn rejections_match_closed_forms_over_one_atom() {
 }
 
 #[test]
+fn strength_side_matches_closed_forms_and_follows_implication() {
+    if !have(
+        &["ltl2tgba", "ltlf2dfa"],
+        "strength_side_matches_closed_forms_and_follows_implication",
+    ) {
+        return;
+    }
+    // φ = G a over the one atom a, with the counts of
+    // `rejections_match_closed_forms_over_one_atom`; ⊤ has 2^k lassos per
+    // split. φ is counted like any candidate rather than scoring 1, and
+    // G a ⇒ a ⇒ F a ⇒ ⊤ and G a ⇒ G F a ⇒ ⊤ order the scores.
+    let k = BOUND as i32;
+    let all = splits(k as f64);
+    let candidates = [
+        Formula::tt(),
+        parse("G a"),
+        parse("a"),
+        parse("G F a"),
+        parse("F a"),
+        Formula::ff(),
+    ];
+    let mut counter =
+        Counter::new(&parse("G a"), Semantics::Infinite, LIMITS).with_side(Side::Strength);
+    let found = counter.similarities(&candidates);
+    let expected = [
+        0.0,
+        splits((2f64.powi(k) - 1.0).log2()) / all,
+        splits((k - 1) as f64) / all,
+        (2f64.powi(k) - 1.0).log2() / all,
+    ];
+    for ((candidate, found), expected) in candidates.iter().zip(&found).zip(expected) {
+        assert!(
+            (found - expected).abs() < 1e-12,
+            "{candidate}: {found} against {expected}"
+        );
+    }
+    assert_eq!(found[5], 1.0, "⊥ rejects every lasso");
+    assert!(found[1] > found[2] && found[2] > found[4] && found[4] > found[0]);
+    assert!(found[1] > found[3] && found[3] > found[0]);
+    // Under LTLf, of the 2^n words of length n, ¬G a has all but one and
+    // ¬a half.
+    let sum = |term: &dyn Fn(i32) -> f64| (1..=k).map(term).sum::<f64>().log2();
+    let mut counter =
+        Counter::new(&parse("G a"), Semantics::Finite, LIMITS).with_side(Side::Strength);
+    let found = counter.similarities(&[Formula::tt(), parse("G a"), parse("a")]);
+    let all = sum(&|n| 2f64.powi(n));
+    let expected = [
+        0.0,
+        sum(&|n| 2f64.powi(n) - 1.0) / all,
+        sum(&|n| 2f64.powi(n - 1)) / all,
+    ];
+    for (found, expected) in found.iter().zip(expected) {
+        assert!(
+            (found - expected).abs() < 1e-12,
+            "{found} against {expected}"
+        );
+    }
+}
+
+#[test]
 fn rejected_side_follows_rejections_on_weakenings_and_separates_near_top() {
     if !have(
         &["ltl2tgba"],

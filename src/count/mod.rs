@@ -100,6 +100,11 @@ pub enum Side {
     Accepted,
     /// ¬φ, ¬φ' and `¬φ & ¬φ'`, which keeps that difference: ⊤ scores 0.
     Rejected,
+    /// ¬φ' against ⊤, with no reference to φ: [`strength_from_logs`], the
+    /// log share of all lassos (finite words under LTLf) that φ' rejects.
+    /// ⊤ scores 0, and over one universe a ⇒ b gives a score of a at
+    /// least that of b. φ itself is counted like any candidate.
+    Strength,
 }
 
 /// What one lasso count may spend before it fails.
@@ -232,7 +237,7 @@ impl Counter {
         let mut needed: Vec<(Formula, usize)> = Vec::new();
         for key in &keys {
             self.counts.queries += 1;
-            if *key == self.phi || self.similarities.contains_key(key) {
+            if self.is_phi(key) || self.similarities.contains_key(key) {
                 self.counts.hits += 1;
                 continue;
             }
@@ -248,18 +253,23 @@ impl Counter {
         let scores = keys
             .iter()
             .map(|key| {
-                if *key == self.phi {
+                if self.is_phi(key) {
                     return 1.0;
                 }
                 if let Some(&score) = self.similarities.get(key) {
                     return score;
                 }
                 let universe = self.universe(key);
-                let [phi, candidate, shared] = self.terms(key).map(|f| self.logs[&(f, universe)]);
-                let score = match (phi, candidate, shared) {
-                    (Some(phi), Some(candidate), Some(shared)) => {
+                let logs: Vec<Option<f64>> = self
+                    .terms(key)
+                    .into_iter()
+                    .map(|f| self.logs[&(f, universe)])
+                    .collect();
+                let score = match logs[..] {
+                    [Some(phi), Some(candidate), Some(shared)] => {
                         similarity_from_logs(phi, candidate, shared)
                     }
+                    [Some(all), Some(rejected)] => strength_from_logs(all, rejected),
                     _ => 0.0,
                 };
                 self.similarities.insert(key.clone(), score);
@@ -357,16 +367,24 @@ impl Counter {
         atoms.len()
     }
 
+    /// Whether `key` is φ and so scores 1 with no count. Under
+    /// [`Side::Strength`] the score does not refer to φ, so φ is counted.
+    fn is_phi(&self, key: &Formula) -> bool {
+        self.side != Side::Strength && *key == self.phi
+    }
+
     /// The formulas whose counts give `candidate`'s similarity: φ, φ' and
-    /// their conjunction, or under [`Side::Rejected`] their negations.
-    fn terms(&mut self, candidate: &Formula) -> [Formula; 3] {
+    /// their conjunction, or under [`Side::Rejected`] their negations; under
+    /// [`Side::Strength`], ⊤ and ¬φ'.
+    fn terms(&mut self, candidate: &Formula) -> Vec<Formula> {
         let [phi, candidate] = match self.side {
             Side::Accepted => [self.phi.clone(), candidate.clone()],
             Side::Rejected => [self.not(&self.phi.clone()), self.not(candidate)],
+            Side::Strength => return vec![Formula::tt(), self.not(candidate)],
         };
         let shared = Formula::binary(BinaryOp::And, phi.clone(), candidate.clone())
             .canonical_shared(&mut self.canonical);
-        [phi, candidate, shared]
+        vec![phi, candidate, shared]
     }
 
     /// The canonical form of `!formula`.
@@ -798,6 +816,18 @@ pub fn rejection_from_logs(phi: f64, candidate: f64) -> f64 {
         return 0.0;
     }
     containment(candidate, phi)
+}
+
+/// The strength of a candidate from the log2 counts of ⊤ and ¬φ' over one
+/// universe (`-inf` for a count of 0): `log count(¬φ') / log count(⊤)`,
+/// the log share of all lassos that φ' rejects, clamped to [0, 1]. ⊤,
+/// which rejects nothing, scores 0, and so does a count of ¬φ' of at most
+/// 1. L(¬b) ⊆ L(¬a) when a ⇒ b, so the score is monotone in implication.
+pub fn strength_from_logs(all: f64, rejected: f64) -> f64 {
+    if rejected == f64::NEG_INFINITY || all == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    containment(rejected, all)
 }
 
 /// How a candidate φ' departs from φ, from [`Counter::drifts`].
@@ -1650,6 +1680,16 @@ mod tests {
 
     fn ap(i: usize) -> Box<Guard> {
         Box::new(Guard::Ap(i))
+    }
+
+    #[test]
+    fn strength_is_zero_for_top_and_grows_with_rejections() {
+        let all = 21.0;
+        assert_eq!(strength_from_logs(all, f64::NEG_INFINITY), 0.0);
+        assert_eq!(strength_from_logs(all, 0.0), 0.0);
+        assert_eq!(strength_from_logs(all, all), 1.0);
+        assert_eq!(strength_from_logs(f64::NEG_INFINITY, 3.0), 0.0);
+        assert!(strength_from_logs(all, 12.0) > strength_from_logs(all, 7.0));
     }
 
     #[test]

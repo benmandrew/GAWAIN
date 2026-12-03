@@ -168,6 +168,12 @@ ARMS = {
     'tuned-noinit': TUNED + ['--initial', 'ignore'],
     'mutation-noinit': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75',
                         '--initial', 'ignore'],
+    # The semantic objective as strength alone, with no pull towards φ, to test
+    # whether the similarity objective is why random mutation beats the GA on
+    # strength in repair mode.
+    'tuned-strength': TUNED + ['--semantic', 'strength'],
+    'mutation-strength': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75',
+                          '--semantic', 'strength'],
     # `tuned` writing every back-end query to <run>.queries, for
     # examples/abstraction_replay.rs.
     'tuned-log': TUNED + ['--log-queries', '{log}'],
