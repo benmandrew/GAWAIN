@@ -33,7 +33,10 @@ use std::time::{Duration, Instant};
 
 pub use demotion::{Demoter, DemotionCounts};
 pub use grade::{GradeCounts, Grader, Status};
-pub use operators::{crossover, monotone_outcomes, monotone_rewrite, mutate, Direction, RuleSet};
+pub use operators::{
+    crossover, monotone_outcomes, monotone_outcomes_sited, monotone_rewrite, mutate, site_extremes,
+    Direction, RuleSet,
+};
 pub use rng::Rng;
 
 use crate::count::{Counter, Drift};
@@ -422,6 +425,20 @@ pub fn filter(offspring: Vec<Formula>, phi: &Formula) -> Vec<Formula> {
         .collect()
 }
 
+/// [`filter`] over outcomes that carry their site, keeping the first site
+/// of each canonical form.
+fn filter_sited<T>(offspring: Vec<(T, Formula)>, phi: &Formula) -> Vec<(T, Formula)> {
+    let cap = BLOAT_RATIO * phi.n_subformulae();
+    let mut seen = HashSet::new();
+    let mut memo = CanonicalMemo::default();
+    offspring
+        .into_iter()
+        .filter(|(_, candidate)| seen.insert(candidate.canonical_shared(&mut memo)))
+        .filter(|(_, candidate)| candidate.n_subformulae() <= cap)
+        .filter(|(_, candidate)| !matches!(candidate.simplify().node(), Node::True))
+        .collect()
+}
+
 /// Drops the candidates Spot proves valid modulo the encoding `invariant`
 /// (that `invariant -> φ'` is valid, so `invariant & !φ'` is
 /// unsatisfiable), in one `ltlfilt` exec, as PEREDUR's vacuity filter asks
@@ -759,6 +776,12 @@ pub struct ClimbCounts {
     /// Holding strengthenings refuted by a stored witness word, with no
     /// pair sent to Spot (LTLf only).
     pub refuted: u64,
+    /// Of `pairs`, the pairs r ⇒ r[s ← extreme] that ask whether a site s
+    /// of the climbing repair r matters (LTLf only).
+    pub site_pairs: u64,
+    /// Holding strengthenings shown equivalent to r by their site's pair,
+    /// with no pair of their own (LTLf only).
+    pub site_skipped: u64,
 }
 
 /// The most strengthenings one repair's climb takes. Each step is strict,
@@ -798,7 +821,13 @@ const CLIMB_BATCH: usize = 8;
 /// The holders left go to Spot as r ⇒ c first: c implies r, so a proof
 /// means c ≡ r and ends there, and that pair is the cheaper, without φ.
 /// Only the rest ask φ ∧ r ⇒ c. A word only refutes, so every pass is
-/// still proved by Spot. Under LTL both pairs of a holder go in one batch,
+/// still proved by Spot. Before the r ⇒ c pairs, each site s that a
+/// holder rewrites asks once a step whether r ⇒ r[s ← extreme], where the
+/// extreme is ⊥ at a positive site and ⊤ at a negative one
+/// ([`site_extremes`]). Every candidate c at s has r[s ← extreme] ⇒ c ⇒ r,
+/// by monotonicity and the rule's soundness, so a proof shows c ≡ r for
+/// all of them with one pair. On the large trace repairs almost every
+/// holder is such an equivalent, at a site the repair ignores. Under LTL both pairs of a holder go in one batch,
 /// as before. See "The output climb" in `docs/dev/search.md`.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_climbed<B: Backend>(
@@ -884,29 +913,34 @@ fn gate_climbed_with<B: Backend>(
         };
         for _ in 0..MAX_CLIMB_STEPS {
             let mut memo = CanonicalMemo::default();
-            let outcomes: Vec<Formula> = literals
+            let outcomes: Vec<(usize, Formula)> = literals
                 .iter()
-                .flat_map(|l| monotone_outcomes(&current, Direction::Strengthen, rules, l))
-                .map(|c| c.simplify())
+                .flat_map(|l| monotone_outcomes_sited(&current, Direction::Strengthen, rules, l))
+                .map(|(site, c)| (site, c.simplify()))
                 .collect();
-            let mut fresh: Vec<(f64, Formula)> = filter(outcomes, phi)
+            let mut fresh: Vec<(f64, usize, Formula)> = filter_sited(outcomes, phi)
                 .into_iter()
-                .filter(|c| seen.insert(c.canonical_shared(&mut memo).digest()))
-                .map(|c| (c.syntactic_similarity(phi), c))
+                .filter(|(_, c)| seen.insert(c.canonical_shared(&mut memo).digest()))
+                .map(|(site, c)| (c.syntactic_similarity(phi), site, c))
                 .collect();
             // Most similar first, then the smaller, so the first one to pass
             // is the step. Spot sees the holders a few at a time, which
             // keeps each exec small and stops at that first pass.
-            fresh.sort_by(|(sa, a), (sb, b)| sb.total_cmp(sa).then_with(|| a.cmp(b)));
+            fresh.sort_by(|(sa, _, a), (sb, _, b)| sb.total_cmp(sa).then_with(|| a.cmp(b)));
+            // r[s ← extreme] per site s, built at the first batch that
+            // needs it, and whether Spot proved r ⇒ r[s ← extreme], per
+            // site asked this step.
+            let mut extremes: Option<Vec<Option<Formula>>> = None;
+            let mut ignored: HashMap<usize, bool> = HashMap::new();
             let mut best = None;
-            let mut holding = Vec::new();
-            for (i, (_, c)) in fresh.iter().enumerate() {
+            let mut holding: Vec<(usize, &Formula)> = Vec::new();
+            for (i, (_, site, c)) in fresh.iter().enumerate() {
                 counts.checked += 1;
                 if matches!(oracle.check(c), Verdict::Holds) {
                     if refutes(&words, c, &atoms, &mut stack) {
                         counts.refuted += 1;
                     } else {
-                        holding.push(c);
+                        holding.push((*site, c));
                     }
                 }
                 if holding.is_empty() || holding.len() < CLIMB_BATCH && i + 1 < fresh.len() {
@@ -921,11 +955,36 @@ fn gate_climbed_with<B: Backend>(
                         counts: &mut counts,
                         errors: &mut gate.errors,
                     };
+                    // A holder c at a site s lies between r[s ← extreme]
+                    // and r, so a proof of r ⇒ r[s ← extreme] proves r ⇒ c
+                    // and c ≡ r: one pair a site, asked once a step,
+                    // settles every holder there. A site pair that is not
+                    // proved, or fails, leaves its holders to their own
+                    // pairs below, so the step is the same.
+                    let extremes = extremes
+                        .get_or_insert_with(|| site_extremes(&current, Direction::Strengthen));
+                    let mut sites: Vec<usize> = (holding.iter())
+                        .map(|&(s, _)| s)
+                        .filter(|s| !ignored.contains_key(s) && extremes[*s].is_some())
+                        .collect();
+                    sites.sort_unstable();
+                    sites.dedup();
+                    let pairs: Vec<(&Formula, &Formula)> = (sites.iter())
+                        .filter_map(|&s| extremes[s].as_ref().map(|e| (&current, e)))
+                        .collect();
+                    ask.counts.site_pairs += pairs.len() as u64;
+                    let (proved, _) = ask.pairs(&pairs, false);
+                    ignored.extend(sites.iter().copied().zip(proved));
+                    let open: Vec<&Formula> = (holding.iter())
+                        .filter(|(s, _)| !ignored.get(s).copied().unwrap_or(false))
+                        .map(|&(_, c)| c)
+                        .collect();
+                    ask.counts.site_skipped += (holding.len() - open.len()) as u64;
                     // r ⇒ c proved means c ≡ r, which is no step.
                     let pairs: Vec<(&Formula, &Formula)> =
-                        holding.iter().map(|&c| (&current, c)).collect();
+                        open.iter().map(|&c| (&current, c)).collect();
                     let (equivalent, _) = ask.pairs(&pairs, false);
-                    let strict: Vec<&Formula> = (holding.iter().zip(&equivalent))
+                    let strict: Vec<&Formula> = (open.iter().zip(&equivalent))
                         .filter(|(_, &e)| !e)
                         .map(|(&c, _)| c)
                         .collect();
@@ -940,7 +999,7 @@ fn gate_climbed_with<B: Backend>(
                 } else {
                     let pairs: Vec<(&Formula, &Formula)> = holding
                         .iter()
-                        .flat_map(|&c| [(&both, c), (&current, c)])
+                        .flat_map(|&(_, c)| [(&both, c), (&current, c)])
                         .collect();
                     counts.pairs += pairs.len() as u64;
                     let (proved, error) = implications_each(&pairs, semantics, limits);
@@ -949,7 +1008,7 @@ fn gate_climbed_with<B: Backend>(
                         .iter()
                         .zip(proved.chunks(2))
                         .find(|(_, proved)| proved[0] && !proved[1])
-                        .map(|(&c, _)| c.clone())
+                        .map(|(&(_, c), _)| c.clone())
                 };
                 if best.is_some() {
                     break;
@@ -1212,10 +1271,68 @@ mod tests {
         assert!(counts.steps >= 1, "{counts:?}");
         assert_eq!(plain_counts.refuted, 0);
         assert!(counts.refuted >= 1, "{counts:?}");
+        // The site pairs are overhead on formulas this small; the pairs
+        // a candidate asks for itself are fewer.
         assert!(
-            counts.pairs < plain_counts.pairs,
+            counts.pairs - counts.site_pairs < plain_counts.pairs,
             "{counts:?} {plain_counts:?}"
         );
+    }
+
+    #[test]
+    fn a_holder_at_a_site_the_repair_ignores_sends_no_pair_of_its_own() {
+        let found = std::process::Command::new("ltlf2dfa")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !found {
+            eprintln!("skipping the LTLf site test: ltlf2dfa not on PATH");
+            return;
+        }
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(60),
+            memory_bytes: 1 << 31,
+        };
+        let traces = "semantics finite\natoms a b c\n\
+                      + 110 011 111 010 111\n\
+                      + 011 111 110 011\n\
+                      + 111 010 110\n";
+        let phi = f("G a & G b");
+        // `F b & G c` is a site that `F b | (F b & G c)` ignores: with it
+        // false the formula is still F b. Every strengthening there is an
+        // equivalent that one site pair settles.
+        let formula = f("F b | (F b & G c)");
+        let similarity = formula.syntactic_similarity(&phi);
+        let population = vec![Scored {
+            formula,
+            objectives: vec![1.0, similarity, similarity],
+        }];
+        let run = |witnesses: bool| {
+            let set = crate::oracle::traces::TraceSet::parse(traces).unwrap();
+            let mut oracle = Oracle::new(set, Words::sample(["a", "b", "c"], 1), limits);
+            let mut counter = Counter::new(&phi, Semantics::Finite, limits);
+            let (gate, counts) = gate_climbed_with(
+                &phi,
+                &population,
+                &Formula::tt(),
+                &mut oracle,
+                &mut counter,
+                RuleSet::Peredur,
+                limits,
+                limits,
+                witnesses,
+            );
+            assert!(gate.errors.is_empty(), "{:?}", gate.errors);
+            let repairs: Vec<Formula> = gate.repairs.iter().map(|r| r.formula.clone()).collect();
+            (repairs, counts)
+        };
+        let (plain, plain_counts) = run(false);
+        let (tiered, counts) = run(true);
+        assert_eq!(tiered, plain);
+        assert_eq!(counts.steps, plain_counts.steps);
+        assert!(counts.site_pairs >= 1, "{counts:?}");
+        assert!(counts.site_skipped >= 1, "{counts:?}");
+        assert_eq!(plain_counts.site_pairs, 0);
     }
 
     #[test]

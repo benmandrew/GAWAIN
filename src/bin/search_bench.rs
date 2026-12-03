@@ -541,6 +541,16 @@ fn search_on<B: Backend>(
         field(&mut out, "climb_checked", &climbed.checked.to_string());
         field(&mut out, "climb_pairs", &climbed.pairs.to_string());
         field(&mut out, "climb_refuted", &climbed.refuted.to_string());
+        field(
+            &mut out,
+            "climb_site_pairs",
+            &climbed.site_pairs.to_string(),
+        );
+        field(
+            &mut out,
+            "climb_site_skipped",
+            &climbed.site_skipped.to_string(),
+        );
         // Whether I ∧ Init implies each repair, in one batch.
         let flags: Vec<Option<bool>> = match &trivial_at_start {
             Some(both) => {

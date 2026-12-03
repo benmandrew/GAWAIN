@@ -140,8 +140,29 @@ pub fn monotone_outcomes(
     rules: RuleSet,
     literal: &Formula,
 ) -> Vec<Formula> {
+    monotone_outcomes_sited(formula, direction, rules, literal)
+        .into_iter()
+        .map(|(_, f)| f)
+        .collect()
+}
+
+/// [`monotone_outcomes`], each with the pre-order index of the site it
+/// rewrites, the index [`site_extremes`] uses. An outcome c of `formula`
+/// at site s lies between `formula[s ← extreme]` and `formula`: the rule
+/// changes the subformula ψ at s to some ψ′ on the side of ψ that
+/// `direction` asks for, the extreme lies beyond every such ψ′ (⊥ ⇒ ψ′
+/// where a strengthening of the whole replaces ψ by a stronger ψ′, ψ′ ⇒
+/// ⊤ where it replaces ψ by a weaker one), and the context of s is
+/// monotone or antitone in it by its polarity.
+pub fn monotone_outcomes_sited(
+    formula: &Formula,
+    direction: Direction,
+    rules: RuleSet,
+    literal: &Formula,
+) -> Vec<(usize, Formula)> {
     let want_weaker = direction == Direction::Weaken;
     let mut out = Vec::new();
+    let mut next = 0;
     outcomes_below(
         formula,
         Polarity::Positive,
@@ -149,11 +170,55 @@ pub fn monotone_outcomes(
         rules,
         literal,
         &mut |f| f,
+        &mut next,
         &mut out,
     );
     out
 }
 
+/// For each pre-order site of `formula`, the formula with that site
+/// replaced by its extreme in `direction`, simplified: for `Strengthen`,
+/// `false` where the site is positive and `true` where it is negative, and
+/// the reverse for `Weaken`; `None` where its polarity is indeterminate,
+/// which has no outcomes. Every outcome [`monotone_outcomes_sited`] gives
+/// at the site lies between this and `formula`, so when the two are
+/// equivalent every such outcome is equivalent to `formula`.
+pub fn site_extremes(formula: &Formula, direction: Direction) -> Vec<Option<Formula>> {
+    let mut polarities = Vec::new();
+    collect_polarities(formula, Polarity::Positive, &mut polarities);
+    let strengthen = direction == Direction::Strengthen;
+    (0..polarities.len())
+        .map(|target| {
+            let constant = match (polarities[target], strengthen) {
+                (Polarity::Indeterminate, _) => return None,
+                (Polarity::Positive, true) | (Polarity::Negative, false) => Formula::ff(),
+                _ => Formula::tt(),
+            };
+            let mut next = 0;
+            Some(replace_any(formula, target, &constant, &mut next).simplify())
+        })
+        .collect()
+}
+
+/// `formula` with the node at pre-order index `target` replaced by `with`.
+fn replace_any(formula: &Formula, target: usize, with: &Formula, next: &mut usize) -> Formula {
+    let index = *next;
+    *next += 1;
+    if index == target {
+        return with.clone();
+    }
+    match formula.node() {
+        Node::True | Node::False | Node::Atom(_) => formula.clone(),
+        Node::Unary(op, child) => Formula::unary(*op, replace_any(child, target, with, next)),
+        Node::Binary(op, lhs, rhs) => {
+            let left = replace_any(lhs, target, with, next);
+            let right = replace_any(rhs, target, with, next);
+            Formula::binary(*op, left, right)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn outcomes_below(
     formula: &Formula,
     polarity: Polarity,
@@ -161,13 +226,16 @@ fn outcomes_below(
     rules: RuleSet,
     literal: &Formula,
     wrap: &mut dyn FnMut(Formula) -> Formula,
-    out: &mut Vec<Formula>,
+    next: &mut usize,
+    out: &mut Vec<(usize, Formula)>,
 ) {
+    let site = *next;
+    *next += 1;
     if polarity != Polarity::Indeterminate {
         let weaken_here = (polarity == Polarity::Positive) == want_weaker;
         for rule in rules_at(formula, weaken_here, rules) {
             for outcome in outcomes(formula, rule, weaken_here, literal) {
-                out.push(wrap(outcome));
+                out.push((site, wrap(outcome)));
             }
         }
     }
@@ -177,14 +245,41 @@ fn outcomes_below(
         Node::Unary(op, child) => {
             let op = *op;
             let mut inner = |c| wrap(Formula::unary(op, c));
-            outcomes_below(child, first, want_weaker, rules, literal, &mut inner, out);
+            outcomes_below(
+                child,
+                first,
+                want_weaker,
+                rules,
+                literal,
+                &mut inner,
+                next,
+                out,
+            );
         }
         Node::Binary(op, lhs, rhs) => {
             let op = *op;
             let mut left = |l| wrap(Formula::binary(op, l, rhs.clone()));
-            outcomes_below(lhs, first, want_weaker, rules, literal, &mut left, out);
+            outcomes_below(
+                lhs,
+                first,
+                want_weaker,
+                rules,
+                literal,
+                &mut left,
+                next,
+                out,
+            );
             let mut right = |r| wrap(Formula::binary(op, lhs.clone(), r));
-            outcomes_below(rhs, second, want_weaker, rules, literal, &mut right, out);
+            outcomes_below(
+                rhs,
+                second,
+                want_weaker,
+                rules,
+                literal,
+                &mut right,
+                next,
+                out,
+            );
         }
     }
 }
@@ -1295,6 +1390,47 @@ mod tests {
         // Under <-> nothing is a site but the root, which is skipped.
         assert!(vacuity_witnesses(&f("a <-> b")).is_empty());
         assert!(vacuity_witnesses(&f("G true")).is_empty());
+    }
+
+    #[test]
+    fn site_extremes_put_false_at_positive_sites_and_true_at_negative_ones() {
+        // Pre-order: G, ->, &, a, b, X c, c. For a strengthening, `a & b`,
+        // `a` and `b` are negative and become true, and `X c` and `c` are
+        // positive and become false, as for the vacuity witnesses.
+        let phi = f("G (a & b -> X c)");
+        let extremes = site_extremes(&phi, Direction::Strengthen);
+        assert_eq!(extremes.len(), 7);
+        let witnesses: Vec<Option<Formula>> = vacuity_witnesses(&phi)
+            .into_iter()
+            .map(|(_, w)| Some(w))
+            .collect();
+        assert_eq!(&extremes[2..], &witnesses[..]);
+        // A weakening takes the other extreme: `c` becomes true, which
+        // makes the whole formula valid.
+        let weaker = site_extremes(&phi, Direction::Weaken);
+        assert_eq!(
+            weaker[6].as_ref().map(|w| w.simplify()),
+            Some(Formula::tt())
+        );
+        // Under <-> only the root has a polarity.
+        let iff = site_extremes(&f("a <-> b"), Direction::Strengthen);
+        assert_eq!(iff[0], Some(Formula::ff()));
+        assert_eq!(&iff[1..], &[None, None]);
+    }
+
+    #[test]
+    fn sited_outcomes_list_the_outcomes_in_order_with_their_sites() {
+        let phi = f("G (a & b -> X c)");
+        let literal = f("!c");
+        let sited =
+            monotone_outcomes_sited(&phi, Direction::Strengthen, RuleSet::Peredur, &literal);
+        let plain = monotone_outcomes(&phi, Direction::Strengthen, RuleSet::Peredur, &literal);
+        assert_eq!(
+            sited.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(),
+            plain
+        );
+        assert!(sited.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!(sited.iter().all(|&(s, _)| s < 7));
     }
 
     #[test]
