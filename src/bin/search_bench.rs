@@ -42,8 +42,10 @@
 //! is the default; `ignore` asks nothing. `--search random` runs the
 //! random-mutation baseline ([`random_search`]) in place of the genetic
 //! search, the default `ga`. `--semantic rejected` counts the
-//! model-counting similarity over the negations ([`Side::Rejected`]), in
-//! place of the default `accepted`.
+//! model-counting similarity over the negations ([`Side::Rejected`]), and
+//! `--semantic strength` scores strength alone, the log share of all lassos
+//! that a candidate rejects ([`Side::Strength`]), each in place of the
+//! default `accepted`.
 //! `--crossover-rate` and
 //! `--monotone-share`, each in [0, 1], set [`Params::crossover_rate`] and
 //! [`Params::p_monotone`] for the rate sweep (defaults 0.1 and 0.25).
@@ -261,7 +263,12 @@ fn parse_args() -> Result<Args, String> {
                 args.side = match value.as_str() {
                     "accepted" => Side::Accepted,
                     "rejected" => Side::Rejected,
-                    _ => return Err(format!("--semantic {value}: accepted or rejected")),
+                    "strength" => Side::Strength,
+                    _ => {
+                        return Err(format!(
+                            "--semantic {value}: accepted, rejected or strength"
+                        ))
+                    }
                 }
             }
             _ => return Err(format!("unknown flag {flag}")),
