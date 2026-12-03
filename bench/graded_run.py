@@ -46,7 +46,8 @@ puts in front by default (same verdicts, so it measures wall time only;
 (`--initial ignore`), `tuned-strength` and `mutation-strength` for the
 strength-only objective, `tuned-axes`, `mutation-axes`, `tuned-archive` and
 `tuned-axes-archive` for the strength and closeness objectives and the
-GA's holder archive, and `tuned-log`, `tuned` writing each back-end
+GA's holder archive, `tuned-feed`, `tuned-dedup` and their `tuned-axes-`
+forms for the crowding fixes ("Crowding" in docs/dev/search.md), and `tuned-log`, `tuned` writing each back-end
 query to <run>.queries for examples/abstraction_replay.rs, and `repair` for
 repair mode; see ARMS. The `random` and
 `states` arms of the ablation ran from commit `ddd9648` (tag `archive/graded-arms`),
@@ -187,6 +188,14 @@ ARMS = {
     # as random search cuts its archive, alone and with the axes.
     'tuned-archive': TUNED + ['--archive', 'on'],
     'tuned-axes-archive': TUNED + ['--objectives', 'axes', '--archive', 'on'],
+    # The crowding fixes: half the parents drawn from the holder archive,
+    # which is also pooled at the end, and one member per semantic class
+    # at selection, under either objective set.
+    'tuned-feed': TUNED + ['--archive', 'on', '--archive-parents', '0.5'],
+    'tuned-dedup': TUNED + ['--semantic-dedup', 'on'],
+    'tuned-axes-feed': TUNED + ['--objectives', 'axes', '--archive', 'on',
+                                '--archive-parents', '0.5'],
+    'tuned-axes-dedup': TUNED + ['--objectives', 'axes', '--semantic-dedup', 'on'],
     # `tuned` writing every back-end query to <run>.queries, for
     # examples/abstraction_replay.rs.
     'tuned-log': TUNED + ['--log-queries', '{log}'],
