@@ -43,7 +43,10 @@ generation of weakenings of φ and the climb, and `tuned-explicit`,
 puts in front by default (same verdicts, so it measures wall time only;
 "Localisation abstraction" in docs/dev/oracle.md), `tuned-noinit` and
 `mutation-noinit`, the headline arms with the initial-state filter off
-(`--initial ignore`), and `tuned-log`, `tuned` writing each back-end
+(`--initial ignore`), `tuned-strength` and `mutation-strength` for the
+strength-only objective, `tuned-axes`, `mutation-axes`, `tuned-archive` and
+`tuned-axes-archive` for the strength and closeness objectives and the
+GA's holder archive, and `tuned-log`, `tuned` writing each back-end
 query to <run>.queries for examples/abstraction_replay.rs, and `repair` for
 repair mode; see ARMS. The `random` and
 `states` arms of the ablation ran from commit `ddd9648` (tag `archive/graded-arms`),
@@ -174,6 +177,16 @@ ARMS = {
     'tuned-strength': TUNED + ['--semantic', 'strength'],
     'mutation-strength': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75',
                           '--semantic', 'strength'],
+    # The search objectives as the evaluation's two axes, strength and
+    # closeness (1 - share), with syntax ("Axes and archive" in
+    # docs/dev/search.md). Random search reads them only in its final cut.
+    'tuned-axes': TUNED + ['--objectives', 'axes'],
+    'mutation-axes': ['--status', 'binary', '--search', 'random', '--monotone-share', '0.75',
+                      '--objectives', 'axes'],
+    # The GA pooling its final population with every distinct holder it saw,
+    # as random search cuts its archive, alone and with the axes.
+    'tuned-archive': TUNED + ['--archive', 'on'],
+    'tuned-axes-archive': TUNED + ['--objectives', 'axes', '--archive', 'on'],
     # `tuned` writing every back-end query to <run>.queries, for
     # examples/abstraction_replay.rs.
     'tuned-log': TUNED + ['--log-queries', '{log}'],

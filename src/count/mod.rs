@@ -38,6 +38,8 @@
 //! letters by truth table in process, as in PEREDUR. A single label or
 //! letter mentioning at most [`LABEL_TABLE_ATOMS`] atoms is counted by
 //! truth table too, and a wider one by Ganak (submodule `ganak`). Counts are kept as base-2 logarithms, so no bound overflows.
+//! [`Objectives::Axes`] replaces the similarity with two objectives,
+//! strength and closeness, from the same cache ([`Counter::objectives`]).
 //! All the translations of one [`Counter::similarities`] call go through
 //! one exec. See "Model-counting similarity" in
 //! `docs/dev/search.md`.
@@ -107,6 +109,21 @@ pub enum Side {
     Strength,
 }
 
+/// Which model-counting objectives [`Counter::objectives`] gives the
+/// search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Objectives {
+    /// One: the similarity of [`Counter::similarities`], on the counter's
+    /// [`Side`].
+    #[default]
+    Semantic,
+    /// Two, the axes the evaluation reports: strength, the
+    /// [`Side::Strength`] score, and closeness, 1 − share, where share is
+    /// that of [`Counter::drifts`]. A failed count scores 0 on either, the
+    /// worst. The counter's [`Side`] is not read.
+    Axes,
+}
+
 /// What one lasso count may spend before it fails.
 #[derive(Clone, Copy, Debug)]
 struct Budget {
@@ -154,6 +171,7 @@ pub struct Counter {
     semantics: Semantics,
     phi_atoms: BTreeSet<Arc<str>>,
     side: Side,
+    objectives: Objectives,
     limits: Limits,
     /// The canonical forms behind the keys of `logs` and `similarities`,
     /// which live for the run, so that keys of related candidates share
@@ -181,6 +199,7 @@ impl Counter {
             semantics,
             phi_atoms: phi.atoms(),
             side: Side::Accepted,
+            objectives: Objectives::Semantic,
             limits,
             canonical,
             logs: HashMap::new(),
@@ -194,6 +213,71 @@ impl Counter {
     pub fn with_side(mut self, side: Side) -> Self {
         self.side = side;
         self
+    }
+
+    /// This counter, giving the search the objectives of `objectives`.
+    pub fn with_objectives(mut self, objectives: Objectives) -> Self {
+        self.objectives = objectives;
+        self
+    }
+
+    /// The model-counting objectives of each candidate, higher is better:
+    /// under [`Objectives::Semantic`] its similarity alone, and under
+    /// [`Objectives::Axes`] its strength and its closeness.
+    pub fn objectives(&mut self, candidates: &[Formula]) -> Vec<Vec<f64>> {
+        match self.objectives {
+            Objectives::Semantic => (self.similarities(candidates).into_iter())
+                .map(|s| vec![s])
+                .collect(),
+            Objectives::Axes => (self.axes(candidates).into_iter()).map(Vec::from).collect(),
+        }
+    }
+
+    /// The strength and closeness of each candidate ([`Objectives::Axes`]):
+    /// [`strength_from_logs`] over ⊤ and ¬φ', and 1 − [`share_from_logs`]
+    /// over φ and `φ & ¬φ'`, all over the universe of φ and the candidate.
+    /// ⊤ scores (0, 1) and φ (its strength, 1). A failed count scores 0. The
+    /// counts share the cache of [`Counter::similarities`] and
+    /// [`Counter::drifts`], so the gate's shares are already counted.
+    fn axes(&mut self, candidates: &[Formula]) -> Vec<[f64; 2]> {
+        let start = Instant::now();
+        let entries: Vec<[(Formula, usize); 4]> = candidates
+            .iter()
+            .map(|candidate| {
+                let universe = self.universe(candidate);
+                let rejected = self.not(candidate);
+                let lost = self.lost(candidate);
+                [Formula::tt(), rejected, self.phi.clone(), lost].map(|f| (f, universe))
+            })
+            .collect();
+        let mut needed = Vec::new();
+        for entry in entries.iter().flatten() {
+            if !self.logs.contains_key(entry) && !needed.contains(entry) {
+                needed.push(entry.clone());
+            }
+        }
+        self.counts.queries += candidates.len() as u64;
+        self.counts.hits += (entries.iter())
+            .filter(|e| e.iter().all(|e| !needed.contains(e)))
+            .count() as u64;
+        self.count_all(needed);
+        let scores = entries
+            .iter()
+            .map(|entries| {
+                let [all, rejected, phi, lost] = entries.clone().map(|e| self.logs[&e]);
+                let strength = match (all, rejected) {
+                    (Some(all), Some(rejected)) => strength_from_logs(all, rejected),
+                    _ => 0.0,
+                };
+                let closeness = match (phi, lost) {
+                    (Some(phi), Some(lost)) => 1.0 - share_from_logs(phi, lost),
+                    _ => 0.0,
+                };
+                [strength, closeness]
+            })
+            .collect();
+        self.counts.time += start.elapsed();
+        scores
     }
 
     /// What this counter has spent so far.
@@ -334,7 +418,7 @@ impl Counter {
                     not(&self.phi).canonical(),
                     and(not(&self.phi), not(candidate)),
                     self.phi.clone(),
-                    and(self.phi.clone(), not(candidate)),
+                    self.lost(candidate),
                 ]
                 .map(|f| (f, universe))
             })
@@ -385,6 +469,14 @@ impl Counter {
         let shared = Formula::binary(BinaryOp::And, phi.clone(), candidate.clone())
             .canonical_shared(&mut self.canonical);
         vec![phi, candidate, shared]
+    }
+
+    /// The canonical form of `φ & !candidate`, the lassos of φ that the
+    /// candidate rejects.
+    fn lost(&mut self, candidate: &Formula) -> Formula {
+        let rejected = Formula::unary(UnaryOp::Not, candidate.clone());
+        Formula::binary(BinaryOp::And, self.phi.clone(), rejected)
+            .canonical_shared(&mut self.canonical)
     }
 
     /// The canonical form of `!formula`.

@@ -10,10 +10,10 @@
 //!     --status binary|graded|graded-feasible|graded-reserve-D
 //!     [--timeout SECS] [--memory-mb MB]
 //!     [--initial ignore|flag|filter] [--search ga|random]
-//!     [--semantic accepted|rejected]
+//!     [--semantic accepted|rejected|strength] [--objectives semantic|axes]
 //!     [--crossover-rate R] [--monotone-share R]
 //!     [--monotone-direction both|weaken|gated] [--rules peredur|ordered]
-//!     [--demotion off|on] [--climb off|on]
+//!     [--demotion off|on] [--climb off|on] [--archive off|on]
 //!     [--abstraction on|off] [--log-queries PATH]
 //! ```
 //!
@@ -45,7 +45,9 @@
 //! model-counting similarity over the negations ([`Side::Rejected`]), and
 //! `--semantic strength` scores strength alone, the log share of all lassos
 //! that a candidate rejects ([`Side::Strength`]), each in place of the
-//! default `accepted`.
+//! default `accepted`. `--objectives axes` replaces that objective with
+//! two, strength and closeness ([`Objectives::Axes`]); it takes no
+//! `--semantic`, and each repair's `semantic` field then holds its strength.
 //! `--crossover-rate` and
 //! `--monotone-share`, each in [0, 1], set [`Params::crossover_rate`] and
 //! [`Params::p_monotone`] for the rate sweep (defaults 0.1 and 0.25).
@@ -57,6 +59,8 @@
 //! one front down at selection ([`Params::demotion`]), and `--climb on`
 //! climbs each repair through proved strengthenings before the gate's last
 //! maximality step ([`gate_climbed`]); both are off by default.
+//! `--archive on` pools the genetic search's final population with every
+//! distinct holder it saw before the last cut ([`Params::archive`]).
 //! `explicit` puts a localisation abstraction in front of the structure
 //! ([`Abstraction`]), which keeps every verdict and adds its counts to the
 //! JSON line; `--abstraction off` leaves it out, and the flag is for
@@ -66,8 +70,8 @@
 //! their simplified forms, similarities, whether Spot proves each a
 //! weakening, and its `kept` and `share` ([`Counter::drifts`]; `null`
 //! where a count failed), the pairs the gate's maximality step asked, the
-//! search that ran, the candidates it bred and
-//! scored, and the counters of the oracle, the counter and the
+//! search that ran, its objectives and archive flag, the candidates it bred
+//! and scored, the distinct holders it saw (`archive_size`), and the counters of the oracle, the counter and the
 //! grader. It is read by `bench/graded_stats.py`.
 
 use std::fmt::Write as _;
@@ -77,7 +81,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gawain::count::{Counter, Side};
+use gawain::count::{Counter, Objectives, Side};
 use gawain::instance::{classify, initial, Instance};
 use gawain::ltl::{BinaryOp, Formula};
 use gawain::mcc::{properties, Net};
@@ -95,7 +99,7 @@ use gawain::search::{
     Status, Steering,
 };
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--abstraction on|off] [--log-queries PATH]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--abstraction on|off] [--log-queries PATH]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -129,12 +133,14 @@ struct Args {
     initial: Initial,
     random: bool,
     side: Side,
+    objectives: Objectives,
     crossover_rate: f64,
     p_monotone: f64,
     steering: Steering,
     rules: RuleSet,
     demotion: bool,
     climb: bool,
+    archive: bool,
     abstraction: Option<bool>,
     log_queries: Option<String>,
 }
@@ -241,7 +247,7 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--log-queries" => args.log_queries = Some(value.clone()),
-            "--demotion" | "--climb" => {
+            "--demotion" | "--climb" | "--archive" => {
                 let on = match value.as_str() {
                     "on" => true,
                     "off" => false,
@@ -249,7 +255,8 @@ fn parse_args() -> Result<Args, String> {
                 };
                 match flag.as_str() {
                     "--demotion" => args.demotion = on,
-                    _ => args.climb = on,
+                    "--climb" => args.climb = on,
+                    _ => args.archive = on,
                 }
             }
             "--rules" => {
@@ -271,11 +278,24 @@ fn parse_args() -> Result<Args, String> {
                     }
                 }
             }
+            "--objectives" => {
+                args.objectives = match value.as_str() {
+                    "semantic" => Objectives::Semantic,
+                    "axes" => Objectives::Axes,
+                    _ => return Err(format!("--objectives {value}: semantic or axes")),
+                }
+            }
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
     if args.model.is_empty() || args.population == 0 || args.status.is_none() {
         return Err("--model, --population and --status are required".into());
+    }
+    if args.objectives == Objectives::Axes && args.side != Side::Accepted {
+        return Err("--objectives axes takes no --semantic".into());
+    }
+    if args.archive && args.random {
+        return Err("--archive on needs --search ga".into());
     }
     if args.abstraction.is_some() && args.backend != "explicit" {
         return Err(format!(
@@ -432,6 +452,12 @@ fn search_on<B: Backend>(
     field(&mut out, "status", &json(&status));
     let which = if args.random { "random" } else { "ga" };
     field(&mut out, "search", &json(which));
+    let objectives = match args.objectives {
+        Objectives::Semantic => "semantic",
+        Objectives::Axes => "axes",
+    };
+    field(&mut out, "objectives", &json(objectives));
+    field(&mut out, "archive", &args.archive.to_string());
     let class = match classify(&phi, &mut oracle) {
         Instance::Satisfied => "satisfied".to_string(),
         Instance::Degenerate => "degenerate".to_string(),
@@ -473,11 +499,13 @@ fn search_on<B: Backend>(
             steering: args.steering,
             rules: args.rules,
             demotion: args.demotion,
+            archive: args.archive,
             ..Params::new(args.generations, args.population)
         };
         let mut rng = Rng::new(args.seed);
-        let mut counter =
-            Counter::new(&phi, oracle.semantics(), SEARCH_LIMITS).with_side(args.side);
+        let mut counter = Counter::new(&phi, oracle.semantics(), SEARCH_LIMITS)
+            .with_side(args.side)
+            .with_objectives(args.objectives);
         let searched = Instant::now();
         let run = if args.random { random_search } else { search };
         let (population, counts, budget) = run(
@@ -493,6 +521,7 @@ fn search_on<B: Backend>(
         grading = counts;
         field(&mut out, "bred", &budget.bred.to_string());
         field(&mut out, "scored", &budget.scored.to_string());
+        field(&mut out, "archive_size", &budget.archive.to_string());
         field(&mut out, "demoted", &budget.demotion.demoted.to_string());
         field(
             &mut out,
