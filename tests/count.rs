@@ -11,7 +11,7 @@ mod common;
 use std::time::Duration;
 
 use common::{have, parse};
-use gawain::count::{similarity_from_logs, Counter, Drift, Side, BOUND};
+use gawain::count::{similarity_from_logs, Counter, Drift, Objectives, Side, BOUND};
 use gawain::ltl::{Formula, UnaryOp};
 use gawain::oracle::process::Limits;
 use gawain::oracle::{implications, Semantics};
@@ -267,6 +267,44 @@ fn strength_side_matches_closed_forms_and_follows_implication() {
             "{found} against {expected}"
         );
     }
+}
+
+#[test]
+fn the_axes_are_strength_and_one_minus_the_share() {
+    if !have(
+        &["ltl2tgba"],
+        "the_axes_are_strength_and_one_minus_the_share",
+    ) {
+        return;
+    }
+    // Under the axes, ⊤ rejects nothing and drops nothing of φ, and φ drops
+    // nothing of itself. G a implies φ = F a, so it is stronger, and it
+    // drops the lassos of F a that leave a somewhere.
+    let phi = parse("F a");
+    let candidates = [Formula::tt(), phi.clone(), parse("G a"), parse("G F a")];
+    let mut axes =
+        Counter::new(&phi, Semantics::Infinite, LIMITS).with_objectives(Objectives::Axes);
+    let found = axes.objectives(&candidates);
+    let mut strength = Counter::new(&phi, Semantics::Infinite, LIMITS).with_side(Side::Strength);
+    let strengths = strength.similarities(&candidates);
+    let shares: Vec<f64> = (axes.drifts(&candidates).into_iter())
+        .map(|d| d.unwrap().share)
+        .collect();
+    for (i, objectives) in found.iter().enumerate() {
+        assert_eq!(objectives.len(), 2, "{objectives:?}");
+        assert_eq!(objectives[0], strengths[i], "{}", candidates[i]);
+        assert_eq!(objectives[1], 1.0 - shares[i], "{}", candidates[i]);
+    }
+    assert_eq!(found[0], [0.0, 1.0], "⊤");
+    assert_eq!(found[1][1], 1.0, "φ");
+    assert!(found[1][0] > 0.0, "{found:?}");
+    assert!(found[2][0] > found[1][0] && found[2][1] < 1.0, "{found:?}");
+    assert!(found[3][0] > found[1][0] && found[3][1] < 1.0, "{found:?}");
+    // The default objectives are the similarity alone.
+    let mut semantic = Counter::new(&phi, Semantics::Infinite, LIMITS);
+    let similarities = Counter::new(&phi, Semantics::Infinite, LIMITS).similarities(&candidates);
+    let wrapped: Vec<Vec<f64>> = similarities.into_iter().map(|s| vec![s]).collect();
+    assert_eq!(semantic.objectives(&candidates), wrapped);
 }
 
 #[test]

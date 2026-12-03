@@ -5,7 +5,9 @@
 //!
 //! One generation breeds one offspring per population slot (crossover, then
 //! mutation, then `simplify`), filters them (repeats, bloat, validity),
-//! scores the survivors (status, syntactic and model-counting similarity),
+//! scores the survivors (status, syntactic and model-counting similarity,
+//! or under [`Objectives::Axes`] strength and closeness in place of the
+//! latter),
 //! pools them with their parents, regrades the pool's status against the
 //! runs of M stored so far ([`grade`]), and keeps the population size by
 //! PEREDUR's `nsga2-apportion` step. See `docs/dev/search.md`.
@@ -13,6 +15,8 @@
 //! [`random_search`] is the baseline without selection: the same breeding,
 //! filters and scores, with each parent drawn uniformly from every
 //! candidate kept so far, and one NSGA-II cut at the end.
+//! [`Params::archive`] gives the genetic search an archive of every holder
+//! it sees, pooled with the final population before the same cut.
 //!
 //! Three of PEREDUR's order-directed features are opt-in arms here, each off
 //! by default: [`Steering::Gated`] picks the monotone direction from the
@@ -39,6 +43,7 @@ pub use operators::{
 };
 pub use rng::Rng;
 
+pub use crate::count::Objectives;
 use crate::count::{Counter, Drift};
 use crate::ltl::{BinaryOp, CanonicalMemo, Formula, Node, UnaryOp};
 use crate::oracle::process::Limits;
@@ -59,8 +64,11 @@ pub const STATUS: usize = 0;
 /// The index of the syntactic-similarity objective.
 pub const SIMILARITY: usize = 1;
 /// The index of the model-counting similarity objective (see
-/// [`crate::count`]).
+/// [`crate::count`]), or of strength under [`Objectives::Axes`].
 pub const SEMANTIC: usize = 2;
+/// The index of the closeness objective, 1 − share, present only under
+/// [`Objectives::Axes`].
+pub const CLOSENESS: usize = 3;
 
 /// The size of a run.
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +93,10 @@ pub struct Params {
     /// moves one front down at selection ([`demotion`]). [`random_search`]
     /// has no selection during the run, so it ignores this.
     pub demotion: bool,
+    /// Whether [`search`] pools its final population with its archive, the
+    /// distinct holders seen during the run, before one last [`select`].
+    /// [`random_search`] always cuts its own archive, so it ignores this.
+    pub archive: bool,
 }
 
 impl Params {
@@ -100,6 +112,7 @@ impl Params {
             steering: Steering::Coin,
             rules: RuleSet::Peredur,
             demotion: false,
+            archive: false,
         }
     }
 }
@@ -121,7 +134,8 @@ pub enum Steering {
 }
 
 /// A candidate with its objective vector, indexed by [`STATUS`],
-/// [`SIMILARITY`] and [`SEMANTIC`].
+/// [`SIMILARITY`] and [`SEMANTIC`], and under [`Objectives::Axes`] also
+/// [`CLOSENESS`].
 #[derive(Clone, Debug)]
 pub struct Scored {
     /// The candidate φ'.
@@ -139,7 +153,7 @@ impl Scored {
 }
 
 /// The counting thread of one search, which runs
-/// [`Counter::similarities`] for every [`score`] call in it.
+/// [`Counter::objectives`] for every [`score`] call in it.
 ///
 /// One thread per search, not per call, so the counter's allocations stay
 /// in one malloc arena. With a thread per generation, glibc spread them
@@ -147,7 +161,7 @@ impl Scored {
 /// Nim traces passed 3 GB in the search phase with about 590 MB live.
 struct Counting {
     jobs: mpsc::Sender<Vec<Formula>>,
-    results: mpsc::Receiver<Vec<f64>>,
+    results: mpsc::Receiver<Vec<Vec<f64>>>,
     wait: Duration,
 }
 
@@ -161,10 +175,7 @@ impl Counting {
         let (result, wait) = std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
                 for candidates in inbox {
-                    if outbox
-                        .send(worker_counter.similarities(&candidates))
-                        .is_err()
-                    {
+                    if outbox.send(worker_counter.objectives(&candidates)).is_err() {
                         break;
                     }
                 }
@@ -191,9 +202,9 @@ impl Counting {
         sent.expect("the counting thread");
     }
 
-    /// The similarities of the last batch started, adding the time since
-    /// `since` to the wait.
-    fn finish(&mut self, since: Instant) -> Vec<f64> {
+    /// The model-counting objectives of the last batch started, adding the
+    /// time since `since` to the wait.
+    fn finish(&mut self, since: Instant) -> Vec<Vec<f64>> {
         let semantic = self.results.recv().expect("the counting thread");
         self.wait += since.elapsed();
         semantic
@@ -201,7 +212,8 @@ impl Counting {
 }
 
 /// Scores `candidates` against the input `phi`: the oracle's status,
-/// syntactic similarity and model-counting similarity. The counts run on
+/// syntactic similarity and the counter's [`Counter::objectives`]. The
+/// counts run on
 /// the counting thread while the oracle checks the candidates, so their
 /// `ltl2tgba` exec overlaps the model checker's.
 fn score<B: Backend>(
@@ -228,7 +240,7 @@ fn score<B: Backend>(
             let similarity = candidate.syntactic_similarity(phi);
             Scored {
                 formula: candidate,
-                objectives: vec![status, similarity, semantic],
+                objectives: [vec![status, similarity], semantic].concat(),
             }
         })
         .collect()
@@ -243,11 +255,54 @@ pub struct Budget {
     pub scored: usize,
     /// What [`Params::demotion`] did, all zero when it is off.
     pub demotion: DemotionCounts,
+    /// The distinct holders seen during the run, φ included when it holds,
+    /// up to [`Formula::canonical`]: [`search`]'s archive, kept whether
+    /// [`Params::archive`] pools it or not, and the holders in
+    /// [`random_search`]'s archive.
+    pub archive: usize,
+}
+
+/// The distinct holders a [`search`] has seen, up to
+/// [`Formula::canonical`], in the order first seen.
+#[derive(Default)]
+struct Archive {
+    members: Vec<Scored>,
+    seen: HashSet<Formula>,
+    /// Lets a child's key share the canonical subtrees of its parents'.
+    memo: CanonicalMemo,
+}
+
+impl Archive {
+    /// Adds the holders of `scored` not seen before.
+    fn record(&mut self, scored: &[Scored]) {
+        for s in scored.iter().filter(|s| s.holds()) {
+            if self.seen.insert(s.formula.canonical_shared(&mut self.memo)) {
+                self.members.push(s.clone());
+            }
+        }
+    }
+}
+
+/// The end-of-run step of [`Params::archive`]: `population` pooled with
+/// `archive` and cut to `size` by [`select`], as [`random_search`] cuts its
+/// archive. Every member of either is in the pool before the cut.
+fn pool_archive(
+    population: Vec<Scored>,
+    archive: &[Scored],
+    size: usize,
+    status: Status,
+) -> Vec<Scored> {
+    let mut pool = population;
+    pool.extend_from_slice(archive);
+    select(pool, size, status)
 }
 
 /// Runs the search from `phi` and returns the final population, best first,
 /// with the cost of grading the status and the candidates spent. Mutation
-/// draws atoms from `phi`'s atoms only.
+/// draws atoms from `phi`'s atoms only. Under [`Params::archive`] the final
+/// population is pooled with every distinct holder seen and cut again
+/// by [`select`]; the archive breeds nothing, so the run and its
+/// budget are those of the search without it.
 pub fn search<B: Backend>(
     phi: &Formula,
     oracle: &mut Oracle<B>,
@@ -269,8 +324,10 @@ pub fn search<B: Backend>(
     };
     let mut demoter =
         (params.demotion).then(|| Demoter::new(&atoms, oracle.semantics(), spot_limits));
+    let mut archive = Archive::default();
     let (population, mut budget) = Counting::run(counter, |counting| {
         let mut population = score(vec![phi.clone()], phi, oracle, counting);
+        archive.record(&population);
         let mut budget = Budget {
             bred: 1,
             scored: 1,
@@ -289,12 +346,9 @@ pub fn search<B: Backend>(
             budget.bred += parents.len();
             budget.scored += offspring.len();
             let scored = score(offspring, phi, oracle, counting);
-            population.extend(drop_valid(
-                scored,
-                invariant,
-                oracle.semantics(),
-                spot_limits,
-            ));
+            let kept = drop_valid(scored, invariant, oracle.semantics(), spot_limits);
+            archive.record(&kept);
+            population.extend(kept);
             regrade(&mut population, oracle);
             population = select_with(
                 population,
@@ -308,6 +362,17 @@ pub fn search<B: Backend>(
     if let Some(demoter) = demoter {
         budget.demotion = demoter.counts();
     }
+    budget.archive = archive.members.len();
+    let population = if params.archive {
+        pool_archive(
+            population,
+            &archive.members,
+            params.population,
+            params.status,
+        )
+    } else {
+        population
+    };
     (population, grader.counts(), budget)
 }
 
@@ -330,7 +395,7 @@ pub fn random_search<B: Backend>(
     assert!(params.population >= 1, "the population needs a member");
     let atoms: Vec<Arc<str>> = phi.atoms().into_iter().collect();
     let mut grader = Grader::new(phi);
-    let (mut archive, budget) = Counting::run(counter, |counting| {
+    let (mut archive, mut budget) = Counting::run(counter, |counting| {
         let mut archive = score(vec![phi.clone()], phi, oracle, counting);
         // `seen` keeps a key per archive member for the run; the memo lets
         // a child's key share the canonical subtrees of its parents'.
@@ -359,6 +424,7 @@ pub fn random_search<B: Backend>(
         }
         (archive, budget)
     });
+    budget.archive = archive.iter().filter(|s| s.holds()).count();
     if params.status.graded() {
         grader.rescore(&mut archive, oracle.lassos());
     }
@@ -577,7 +643,8 @@ pub struct Repair {
     pub weakening: bool,
     /// Its syntactic similarity to φ.
     pub similarity: f64,
-    /// Its model-counting similarity to φ.
+    /// Its model-counting similarity to φ, the [`SEMANTIC`] objective, so
+    /// its strength under [`Objectives::Axes`].
     pub semantic: f64,
     /// Its kept and share against φ ([`Counter::drifts`]), or `None` when
     /// a count failed. The gate's maximality step reads the share.
@@ -1744,6 +1811,106 @@ mod tests {
                 })
                 .collect();
             assert_eq!(bred, expected);
+        }
+    }
+
+    #[test]
+    fn the_archive_keeps_each_distinct_holder_once() {
+        let mut archive = Archive::default();
+        archive.record(&[scored("F b", 1.0, 0.2), scored("G a", 0.0, 0.5)]);
+        archive.record(&[scored("F !!b", 1.0, 0.2), scored("G b", 1.0, 0.4)]);
+        let names: Vec<String> = (archive.members.iter())
+            .map(|s| s.formula.to_string())
+            .collect();
+        assert_eq!(names, [f("F b").to_string(), f("G b").to_string()]);
+    }
+
+    #[test]
+    fn the_archive_pool_is_the_population_and_the_archive_cut_to_size() {
+        // The population lost `G b`, which dominates its holder `F b`; the
+        // pool gets it back, and the cut is `select` over both.
+        let population = vec![
+            scored("phi", 0.0, 1.0),
+            scored("F b", 1.0, 0.2),
+            scored("F b", 1.0, 0.2),
+        ];
+        let archive = vec![scored("F b", 1.0, 0.2), scored("G b", 1.0, 0.6)];
+        for size in [1, 2, 3, 5] {
+            let pooled = pool_archive(population.clone(), &archive, size, Status::Binary);
+            let mut pool = population.clone();
+            pool.extend(archive.clone());
+            let names =
+                |p: &[Scored]| -> Vec<String> { p.iter().map(|s| s.formula.to_string()).collect() };
+            assert_eq!(names(&pooled), names(&select(pool, size, Status::Binary)));
+            assert_eq!(pooled.len(), size);
+            // The first front is `phi` and `G b`.
+            if size >= 2 {
+                assert!(names(&pooled).contains(&"G b".to_string()), "{size}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_archive_and_the_axes_keep_the_budget() {
+        let found = std::process::Command::new("ltlf2dfa")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !found {
+            eprintln!("skipping the archive search test: ltlf2dfa not on PATH");
+            return;
+        }
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(60),
+            memory_bytes: 1 << 31,
+        };
+        let traces = "semantics finite\natoms a b c\n\
+                      + 110 011 111 010 111\n\
+                      + 011 111 110 011\n\
+                      + 111 010 110\n";
+        let phi = f("G a & G b");
+        let run = |archive: bool, objectives: Objectives| {
+            let set = crate::oracle::traces::TraceSet::parse(traces).unwrap();
+            let mut oracle = Oracle::memo_only(set);
+            let mut counter =
+                Counter::new(&phi, Semantics::Finite, limits).with_objectives(objectives);
+            let params = Params {
+                status: Status::Binary,
+                archive,
+                ..Params::new(4, 6)
+            };
+            search(
+                &phi,
+                &mut oracle,
+                &mut counter,
+                &Formula::tt(),
+                params,
+                limits,
+                &mut Rng::new(7),
+            )
+        };
+        let (plain, _, plain_budget) = run(false, Objectives::Semantic);
+        let (pooled, _, budget) = run(true, Objectives::Semantic);
+        // The archive breeds nothing, so the run is the same one.
+        assert_eq!(budget, plain_budget);
+        assert_eq!(budget.bred, 1 + 4 * 6);
+        assert!(budget.archive >= 1, "{budget:?}");
+        assert_eq!(pooled.len(), 6);
+        let before: HashSet<Formula> = plain.iter().map(|s| s.formula.canonical()).collect();
+        assert!(
+            (pooled.iter()).all(|s| s.holds() || before.contains(&s.formula.canonical())),
+            "{pooled:?}"
+        );
+        let (axes, _, axes_budget) = run(false, Objectives::Axes);
+        assert_eq!(axes_budget.bred, budget.bred);
+        for s in &axes {
+            assert_eq!(s.objectives.len(), 4, "{s:?}");
+            assert!(s.objectives[SEMANTIC..]
+                .iter()
+                .all(|x| (0.0..=1.0).contains(x)));
+        }
+        if let Some(phi) = axes.iter().find(|s| s.formula == phi) {
+            assert_eq!(phi.objectives[CLOSENESS], 1.0);
         }
     }
 }
