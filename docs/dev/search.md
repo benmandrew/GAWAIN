@@ -695,7 +695,21 @@ Under the default objectives, semantic deduplication is the only fix that revers
 
 The two fixes swap places under the axes. Deduplication adds nothing over `tuned-axes`, which already reports more distinct repairs than its twin, probably because members that share a strength rarely also share a closeness, so few classes hold two members (not measured). Feeding the archive back gives the largest gains of the screen. Against `tuned-axes-archive` directly, the same pool with no feeding, `tuned-axes-feed` has a larger maximal set (+2.5, p = 0.036, higher on 18 of 25) and more distinct repairs (+3.5, p = 0.067), with share and kept unchanged (p = 0.47 and 0.96). So under the axes the archive helps during the run, not only at its end. Why it hurts under the default objectives is not measured.
 
-The confirmation of `tuned-dedup` and `tuned-axes-dedup` on the 100 instances at five seeds is pending.
+### The confirmation
+
+The best fix under each objective set, `tuned-dedup` (`dc55032`) and `tuned-axes-feed` (`4cb42b3`), was run on all 100 model instances at seeds 1 to 5 and 30 × 40, on av2 and av3. Each was compared with its twin and with its unfixed parent. The parents and twins are the five-seed runs of "Axes and archive" and of the repair-mode pilot. *Diversity* is the net containment of `bench/diversity_stats.py` at K = 3 (positive: the arm's repairs contain more of the other's than the reverse). *Coverage* is each arm's mean share of the joint maximal set (`bench/coverage_stats.py`), over all arms in the comparison.
+
+| Arm against | Net subsumption, HL (p) | Two-axis net, HL (p) | Diversity, HL (p) | Coverage, arm against other (p) | Share of maximal repairs, HL (p) |
+|---|---|---|---|---|---|
+| `tuned` against `mutation-tuned` (reference) | −0.160 (< 0.0001) | +0.071 (< 0.0001) | −0.152 (< 0.0001) | 0.31 against 0.50 (< 0.0001) | −0.093 (< 0.0001) |
+| `tuned-dedup` against `mutation-tuned` | −0.122 (0.0004) | +0.026 (0.27) | −0.180 (< 0.0001) | 0.43 against 0.50 (0.02) | −0.044 (0.018) |
+| `tuned-dedup` against `tuned` | +0.052 (0.11) | −0.025 (0.43) | −0.039 (0.033) | 0.43 against 0.31 (< 0.0001) | +0.012 (0.2) |
+| `tuned-axes` against `mutation-axes` (reference) | +0.108 (0.0002) | +0.068 (0.031) | +0.023 (0.29) | 0.29 against 0.34 (0.008) | +0.007 (0.72) |
+| `tuned-axes-feed` against `mutation-axes` | +0.250 (< 0.0001) | +0.059 (0.004) | +0.163 (< 0.0001) | 0.47 against 0.34 (< 0.0001) | +0.132 (< 0.0001) |
+| `tuned-axes-feed` against `tuned-axes` | +0.167 (< 0.0001) | +0.104 (0.16) | +0.169 (< 0.0001) | 0.47 against 0.29 (< 0.0001) | +0.144 (< 0.0001) |
+| `tuned-axes-feed` against `tuned-axes-archive` | +0.096 (0.0002) | +0.087 (0.22) | +0.029 (0.079) | 0.47 against 0.36 (< 0.0001) | +0.041 (0.064) |
+
+Net subsumption is the Hodges-Lehmann shift over the pooled maximal sets, with the exact signed-rank p. Under the default objectives, deduplication does not fix the crowding. It finds 18 more distinct repairs per instance than `tuned`, and its maximal sets are 4 larger, but those repairs are no more spread (diversity −0.039; 0 at K = 1 and 2) and no stronger, and it still loses to its twin on every measure but the two-axis net. Under the axes, feeding the archive back makes the GA stronger and more diverse than its twin, and it covers more of the joint maximal set than any other arm. Most of its strength gain is drift: its maximal repairs are further from φ (share +0.13), and in 988 of the 1,013 pairs where its repair is strictly stronger than its twin's, it is further from φ. The two-axis gain of +0.06 is what survives at no greater distance. BEEM reverses the pooled result (−0.333, mutation stronger on 10 of 14). Against `tuned-axes-archive`, the archive alone supplies most of the diversity gain, and feeding adds strength and coverage at a share difference that is not significant. Outputs are in `~/aragon/repair-crowd/out-all-*` on av2 and av3.
 
 ## Incremental maximality
 
