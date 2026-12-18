@@ -331,15 +331,17 @@ fn reader(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
 }
 
 /// Waits for the child until `deadline`, and returns `None` if it is
-/// still running then. The poll interval grows from 1 ms to 20 ms, so a 30 ms
-/// tool run is not rounded up much. On macOS each poll also enforces
-/// `limits.memory_bytes` on `group`.
+/// still running then. On Linux it sleeps until the kernel reports the exit.
+/// Elsewhere it polls, on an interval that grows from 1 ms to 20 ms, and on
+/// macOS each poll also enforces `limits.memory_bytes` on `group`.
 fn wait(
     child: &mut Child,
     group: libc::pid_t,
     limits: Limits,
     deadline: Instant,
 ) -> Option<ExitStatus> {
+    #[cfg(target_os = "linux")]
+    sleep_until_exit(child, deadline);
     let mut pause = Duration::from_millis(1);
     loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -361,6 +363,34 @@ fn wait(
         }
         thread::sleep(pause.min(deadline - now));
         pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// Sleeps until the child exits or `deadline` passes, or not at all where
+/// the kernel has no `pidfd_open` (before Linux 5.3). See "Waiting for a
+/// tool" in `docs/dev/oracle-performance.md`.
+#[cfg(target_os = "linux")]
+fn sleep_until_exit(child: &Child, deadline: Instant) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: pidfd_open takes a pid and flags, and returns a new descriptor
+    // or -1. The child is not reaped yet, so the pid is its own.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fd` is open and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    let mut watch = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    let millis = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+    // An early return, as on a signal, leaves the rest to the caller's loop.
+    // SAFETY: `watch` is one valid pollfd for the whole call.
+    unsafe {
+        libc::poll(&mut watch, 1, millis);
     }
 }
 
