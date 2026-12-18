@@ -1,13 +1,17 @@
-//! Witness words for refuted LTLf implications, for the output climb.
+//! Witness words for refuted implications, for the output gate.
 //!
-//! Under [`Semantics::Finite`](super::Semantics::Finite), Spot decides
-//! ψ ⇒ φ by building the MTDFA of ψ ∧ ¬φ ([`implications`](super::implications)).
-//! When the pair is refuted that automaton accepts something, and a few of
-//! its words cost only a walk over the DOT that `ltlf2dfa` already printed.
-//! [`implications_with_witnesses`] returns them with the verdicts. Each is
-//! a word of ψ, so a later candidate c that fails on one is refuted
-//! (ψ ⇏ c) without another exec. A word only ever refutes: a pair is
-//! proved by Spot alone.
+//! Spot decides ψ ⇒ φ by building an automaton of ψ ∧ ¬φ
+//! ([`implications`](super::implications)). When the pair is refuted that
+//! automaton accepts something. [`implications_with_witnesses`] returns a
+//! few of its words with the verdicts. Each is a word of ψ, so a later
+//! candidate c that fails on one is refuted (ψ ⇏ c) without another exec.
+//! A word only ever refutes: a pair is proved by Spot alone.
+//!
+//! Under [`Semantics::Infinite`], `ltl2tgba --format=%w` prints one
+//! accepted lasso of each line, or nothing for an empty language, so the
+//! exec that decides a batch also gives the words. Under
+//! [`Semantics::Finite`] the words cost only a walk over the DOT that
+//! `ltlf2dfa` already printed.
 //!
 //! The MTDFA in DOT has one box per state, pointing at the root of a BDD
 //! over the atoms. A BDD path (dotted edge for 0, solid for 1) ends at a
@@ -22,9 +26,15 @@ use std::sync::Arc;
 use super::packed::{Packed, MAX_LEN};
 use super::process::{self, Limits};
 use super::spot::{mtdfa_blocks, pair_lines, parse_mtdfas, stdin, MTDFA_ARGS};
-use crate::ltl::Formula;
+use super::Semantics;
+use crate::ltl::{BinaryOp, Formula, Node as Ltl, UnaryOp};
 
-/// Words drawn from each refuted pair.
+/// The `ltl2tgba` arguments that print one accepted word of each stdin
+/// line, or an empty line when it has none. Both switches skip work on an
+/// automaton that nobody reads.
+const LASSO_ARGS: &[&str] = &["--low", "--any", "--format=%w", "-F", "-"];
+
+/// Words drawn from each refuted LTLf pair.
 pub const WITNESSES_PER_PAIR: usize = 4;
 /// The longest witness word drawn.
 pub const WITNESS_LENGTH: usize = 32;
@@ -233,16 +243,79 @@ fn words(m: &Mtdfa, n_atoms: usize, n: usize, max_len: usize, rng: &mut u64) -> 
     found
 }
 
-/// For each pair (ψ, φ), whether Spot proved ψ ⇒ φ under LTLf, as
-/// [`implications`](super::implications) decides it in one `ltlf2dfa`
-/// exec, and up to [`WITNESSES_PER_PAIR`] words of ψ ∧ ¬φ from each pair
-/// that `wanted` marks and Spot refuted. Each word is packed over `atoms`,
-/// which must hold every atom of the pairs, and has at most
-/// [`WITNESS_LENGTH`] positions. `rng` seeds the walks. An `Err` is
-/// "unknown" for the whole batch, as there.
+/// The letters of a word as `ltl2tgba --format=%w` prints it: a prefix and
+/// `cycle{…}`, each letter a conjunction of literals. `None` for any other
+/// text, or a word longer than [`MAX_LEN`]. An atom a letter leaves open is
+/// drawn at random.
+fn lasso(text: &str, atoms: &[Arc<str>], rng: &mut u64) -> Option<Packed> {
+    let (prefix, cycle) = text.strip_suffix('}')?.split_once("cycle{")?;
+    let mut letters: Vec<&str> = prefix.split(';').collect();
+    letters.pop();
+    let start = letters.len();
+    letters.extend(cycle.split(';'));
+    if letters.len() > MAX_LEN {
+        return None;
+    }
+    let mut bits: Vec<u64> = atoms.iter().map(|_| next(rng)).collect();
+    for (position, letter) in letters.iter().enumerate() {
+        let letter: Formula = letter.trim().parse().ok()?;
+        let mut open = vec![&letter];
+        while let Some(literal) = open.pop() {
+            let (atom, holds) = match literal.node() {
+                Ltl::True => continue,
+                Ltl::Binary(BinaryOp::And, l, r) => {
+                    open.extend([l, r]);
+                    continue;
+                }
+                Ltl::Unary(UnaryOp::Not, atom) => (atom, false),
+                _ => (literal, true),
+            };
+            let Ltl::Atom(name) = atom.node() else {
+                return None;
+            };
+            let word = &mut bits[atoms.iter().position(|a| a == name)?];
+            *word &= !(1 << position);
+            *word |= u64::from(holds) << position;
+        }
+    }
+    let mask = u64::MAX >> (64 - letters.len());
+    bits.iter_mut().for_each(|word| *word &= mask);
+    Some(Packed::from_words(letters.len(), start, bits))
+}
+
+/// Reads one line `%w` per pair: a pair is proved when its line is empty.
+fn parse_lassos(
+    stdout: &str,
+    n_pairs: usize,
+    atoms: &[Arc<str>],
+    rng: &mut u64,
+) -> Result<(Vec<bool>, Vec<Packed>), String> {
+    let proved: Vec<bool> = stdout.lines().map(str::is_empty).collect();
+    if proved.len() != n_pairs {
+        return Err(format!(
+            "ltl2tgba: {} lines for {n_pairs} pairs",
+            proved.len()
+        ));
+    }
+    let found = (stdout.lines())
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| lasso(line, atoms, rng))
+        .collect();
+    Ok((proved, found))
+}
+
+/// For each pair (ψ, φ), whether Spot proved ψ ⇒ φ under `semantics`, as
+/// [`implications`](super::implications) decides it, and words of ψ ∧ ¬φ
+/// from the pairs that Spot refuted, all in one exec. Under LTLf that is
+/// the same `ltlf2dfa` exec, with up to [`WITNESSES_PER_PAIR`] words a pair
+/// of at most [`WITNESS_LENGTH`] positions. Under LTL it is `ltl2tgba`,
+/// which prints one lasso a pair and takes about as long as `ltlfilt`. Each
+/// word is packed over `atoms`, which must hold every atom of the pairs.
+/// `rng` seeds the free choices. An `Err` is "unknown" for the whole batch,
+/// as there.
 pub(crate) fn implications_with_witnesses(
     pairs: &[(&Formula, &Formula)],
-    wanted: &[bool],
+    semantics: Semantics,
     atoms: &[Arc<str>],
     rng: &mut u64,
     limits: Limits,
@@ -251,17 +324,24 @@ pub(crate) fn implications_with_witnesses(
     if lines.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut command = Command::new("ltlf2dfa");
-    command.args(MTDFA_ARGS);
-    let output = process::run(&mut command, &stdin(&lines)?, limits)
-        .map_err(|e| format!("ltlf2dfa: {e}"))?;
+    let (tool, args) = match semantics {
+        Semantics::Infinite => ("ltl2tgba", LASSO_ARGS),
+        Semantics::Finite => ("ltlf2dfa", &MTDFA_ARGS[..]),
+    };
+    let mut command = Command::new(tool);
+    command.args(args);
+    let output =
+        process::run(&mut command, &stdin(&lines)?, limits).map_err(|e| format!("{tool}: {e}"))?;
     if output.status.code() != Some(0) {
-        return Err(format!("ltlf2dfa: {}", output.stderr.trim()));
+        return Err(format!("{tool}: {}", output.stderr.trim()));
+    }
+    if semantics == Semantics::Infinite {
+        return parse_lassos(&output.stdout, pairs.len(), atoms, rng);
     }
     let proved = parse_mtdfas(&output.stdout, pairs.len())?;
     let mut found = Vec::new();
-    for ((block, &proved), &wanted) in mtdfa_blocks(&output.stdout).zip(&proved).zip(wanted) {
-        if !proved && wanted {
+    for (block, &proved) in mtdfa_blocks(&output.stdout).zip(&proved) {
+        if !proved {
             let m = parse(block, atoms)?;
             found.extend(words(
                 &m,
@@ -311,17 +391,17 @@ mod tests {
         ];
         let pairs: Vec<(&Formula, &Formula)> = pairs.iter().map(|(p, q)| (p, q)).collect();
         let mut rng = 7;
-        let wanted = [true, true, false, true];
         let (proved, words) =
-            implications_with_witnesses(&pairs, &wanted, &atoms, &mut rng, LIMITS).unwrap();
+            implications_with_witnesses(&pairs, Semantics::Finite, &atoms, &mut rng, LIMITS)
+                .unwrap();
         // X is weak, so a U (b & X c) holds on a word ending at b.
         assert_eq!(proved, [false, true, false, false]);
-        // Two refuted pairs are wanted, and each gives its words.
-        assert_eq!(words.len(), 2 * WITNESSES_PER_PAIR);
+        assert_eq!(words.len(), 3 * WITNESSES_PER_PAIR);
         let mut stack = Vec::new();
         for (k, (psi, phi)) in [
             (0, (&pairs[0].0, &pairs[0].1)),
-            (1, (&pairs[3].0, &pairs[3].1)),
+            (1, (&pairs[2].0, &pairs[2].1)),
+            (2, (&pairs[3].0, &pairs[3].1)),
         ] {
             let both = Program::new(
                 &Formula::binary(
@@ -335,6 +415,54 @@ mod tests {
                 assert!(both.satisfies(word, &mut stack), "{word:?}");
             }
         }
+    }
+
+    #[test]
+    fn refuted_ltl_pairs_give_a_lasso_of_the_left_side_that_fails_the_right() {
+        if Command::new("ltl2tgba").arg("--version").output().is_err() {
+            eprintln!(
+                "skipping refuted_ltl_pairs_give_a_lasso_of_the_left_side_that_fails_the_right: \
+                 ltl2tgba not on PATH"
+            );
+            return;
+        }
+        // Spot needs `a[0]` quoted.
+        let atoms: Vec<Arc<str>> = ["a[0]", "b", "c"].into_iter().map(Arc::from).collect();
+        let pairs = [
+            (f("G F \"a[0]\" & G F !\"a[0]\""), f("F G b")),
+            (f("G \"a[0]\" & F b"), f("\"a[0]\"")),
+            (f("X X c"), f("c")),
+            (f("\"a[0]\" U (b & X c)"), f("F c")),
+            (f("true"), f("G !(b & \"a[0]\")")),
+        ];
+        let pairs: Vec<(&Formula, &Formula)> = pairs.iter().map(|(p, q)| (p, q)).collect();
+        let (proved, words) =
+            implications_with_witnesses(&pairs, Semantics::Infinite, &atoms, &mut 7, LIMITS)
+                .unwrap();
+        assert_eq!(proved, [false, true, false, true, false]);
+        assert_eq!(words.len(), 3);
+        let mut stack = Vec::new();
+        for ((psi, phi), word) in [pairs[0], pairs[2], pairs[4]].into_iter().zip(&words) {
+            assert!(Program::new(psi, &atoms).satisfies(word, &mut stack));
+            assert!(!Program::new(phi, &atoms).satisfies(word, &mut stack));
+        }
+    }
+
+    #[test]
+    fn the_lasso_parser_reads_cubes_and_rejects_the_rest() {
+        let atoms: Vec<Arc<str>> = ["a", "b"].into_iter().map(Arc::from).collect();
+        let mut stack = Vec::new();
+        let word = lasso("a & !b; 1; cycle{!a & b; a}", &atoms, &mut 3).unwrap();
+        for text in ["a & !b", "X X (!a & b)", "X X X a", "X X G F (!a & b)"] {
+            assert!(
+                Program::new(&f(text), &atoms).satisfies(&word, &mut stack),
+                "{text}"
+            );
+        }
+        for bad in ["", "a; b", "cycle{a | b}", "cycle{d}"] {
+            assert!(lasso(bad, &atoms, &mut 3).is_none(), "{bad:?}");
+        }
+        assert!(lasso(&format!("{}cycle{{a}}", "a; ".repeat(64)), &atoms, &mut 3).is_none());
     }
 
     #[test]
