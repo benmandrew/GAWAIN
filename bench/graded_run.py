@@ -4,7 +4,11 @@
 Every instance of DIR/instances.tsv (from bench/graded_prep.py) runs under
 every arm and seed, JOBS at a time, one search_bench process per run. A run
 writes DIR/runs/<name>-<arm>-<seed>.json, or <...>.err with its stderr when
-it prints no JSON line (a timeout or a crash). A run whose JSON exists is
+it prints no JSON line (a timeout or a crash). At its cap a run gets SIGTERM,
+on which search_bench prints a line of the counters so far, and SIGKILL
+GRACE seconds later. That line goes to DIR/runs/<...>.killed beside the
+.err: it has no repairs to read, so it is kept out of the *.json files that
+every analysis script reads as finished runs. A run whose JSON exists is
 skipped, so the script resumes. Runs are ordered seed-major with the arms
 interleaved, so a partial sweep stays paired.
 
@@ -64,6 +68,7 @@ usage: graded_run.py DIR JOBS --seeds 1-10 --arms binary,graded
 import argparse
 import concurrent.futures as cf
 import csv
+import json
 import re
 import shutil
 import subprocess
@@ -72,6 +77,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SPOT = '2.15.1'
+# Seconds between SIGTERM at a run's cap and SIGKILL.
+GRACE = 30
 # The search_bench flags of each arm. The arms measured before the
 # initial-state filter became the default keep `--initial ignore`, so they
 # reproduce that part of their recorded configuration.
@@ -236,6 +243,7 @@ def run(job, d, out, budget, binary, prefix, limit):
     row, seed, arm = job
     base = f"{row['name']}-{arm}-{seed}"
     json_path, err_path = out / f'{base}.json', out / f'{base}.err'
+    killed_path = out / f'{base}.killed'
     if json_path.exists():
         return 'skip'
     args = [binary, '--backend', row['backend'], '--model', str(d / row['model']),
@@ -247,16 +255,19 @@ def run(job, d, out, budget, binary, prefix, limit):
             args += [flag, row[key]]
     start = time.time()
     try:
-        r = subprocess.run(prefix + ['nice', '-n', '10', 'timeout', str(limit)] + args,
-                           capture_output=True, text=True, timeout=limit + 60)
+        r = subprocess.run(prefix + ['nice', '-n', '10', 'timeout', '-k', str(GRACE), str(limit)] + args,
+                           capture_output=True, text=True, timeout=limit + GRACE + 60)
         stdout, stderr = r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         stdout, stderr = '', 'killed by the runner\n'
     line = stdout.strip().splitlines()[-1] if stdout.strip() else ''
     if line.startswith('{'):
-        json_path.write_text(line + '\n')
-        err_path.unlink(missing_ok=True)
-        return 'ok'
+        if json.loads(line).get('stopped_by') != 'killed':
+            json_path.write_text(line + '\n')
+            err_path.unlink(missing_ok=True)
+            killed_path.unlink(missing_ok=True)
+            return 'ok'
+        killed_path.write_text(line + '\n')
     err_path.write_text(f'{stderr}\nno result after {time.time() - start:.0f} s\n')
     return 'error'
 

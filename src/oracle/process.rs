@@ -5,13 +5,15 @@
 //! stdout and stderr. On a timeout it kills the child's whole process group,
 //! since tools such as `pan` and `gcc` start children of their own. A
 //! timeout or a death by signal is a [`RunError`], which a back end reports
-//! as `Verdict::Unknown`, never as a verdict. See "Persistent processes,
+//! as `Verdict::Unknown`, never as a verdict. [`on_sigterm`] lets a program
+//! end on SIGTERM with its children killed and its counters written. See "Persistent processes,
 //! parallelism and resource limits" in `docs/dev/oracle-performance.md`.
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -64,6 +66,59 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+/// The process groups of the children now running.
+static GROUPS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+/// On SIGTERM, kills every running child with its process group, calls
+/// `report`, and exits with status 143. Call it before the program starts
+/// any thread.
+///
+/// No signal handler runs. SIGTERM is blocked in this thread and in every
+/// thread it starts later, and one thread waits for it with `sigwait`, so
+/// `report` may allocate and lock as any code may. The other threads keep
+/// running meanwhile, but a [`run`] in one of them never returns and never
+/// starts a child once the children are killed, so none reads a killed tool
+/// as an answer.
+pub fn on_sigterm(report: impl FnOnce() + Send + 'static) {
+    set_sigterm(libc::SIG_BLOCK);
+    thread::spawn(move || {
+        let mut signal = 0;
+        // SAFETY: the set and `signal` are valid for the call.
+        while unsafe { libc::sigwait(&sigterm(), &mut signal) } != 0 {}
+        let groups = GROUPS.lock().expect("the group list");
+        for &group in groups.iter() {
+            // SAFETY: killpg has no memory-safety preconditions.
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        }
+        // Never unlocked, which stops every later `run`.
+        std::mem::forget(groups);
+        report();
+        std::process::exit(128 + libc::SIGTERM);
+    });
+}
+
+/// The signal set that holds SIGTERM alone.
+fn sigterm() -> libc::sigset_t {
+    // SAFETY: sigset_t is plain data, which sigemptyset initialises.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        set
+    }
+}
+
+/// Blocks or unblocks SIGTERM in this thread. It is async-signal-safe.
+fn set_sigterm(how: libc::c_int) {
+    // SAFETY: the set is valid for the call, and the old mask is not asked
+    // for.
+    unsafe {
+        libc::pthread_sigmask(how, &sigterm(), std::ptr::null_mut());
+    }
+}
+
 /// Runs `command` with `stdin` as its standard input under `limits`.
 ///
 /// Whatever the outcome, every process left in the child's group is killed
@@ -75,7 +130,8 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
     #[cfg(target_os = "linux")]
     let memory = limits.memory_bytes;
     // SAFETY: the closure runs between fork and exec and calls only
-    // async-signal-safe functions (setsid, setrlimit, prctl).
+    // async-signal-safe functions (setsid, setrlimit, prctl,
+    // pthread_sigmask).
     // PR_SET_PDEATHSIG exists only on Linux. On other targets a child can
     // outlive this process if this process dies before it kills the group.
     unsafe {
@@ -86,6 +142,8 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
             #[cfg(target_os = "linux")]
             set_limit(libc::RLIMIT_AS, memory)?;
             set_limit(libc::RLIMIT_CPU, cpu_secs)?;
+            // The child inherits the block of `on_sigterm`.
+            set_sigterm(libc::SIG_UNBLOCK);
             #[cfg(target_os = "linux")]
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
                 return Err(io::Error::last_os_error());
@@ -93,14 +151,17 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
             Ok(())
         });
     }
-    let mut child = command
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(RunError::Spawn)?;
+        .stderr(Stdio::piped());
+    // Locked over the spawn, so that `on_sigterm` misses no child.
+    let mut groups = GROUPS.lock().expect("the group list");
+    let mut child = command.spawn().map_err(RunError::Spawn)?;
     // The child is its own session leader, so its pid is its group id.
     let group = child.id() as libc::pid_t;
+    groups.push(group);
+    drop(groups);
 
     let mut input = child.stdin.take().expect("stdin is piped");
     let text = stdin.to_owned();
@@ -119,6 +180,9 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
     if status.is_none() {
         let _ = child.wait();
     }
+    let mut groups = GROUPS.lock().expect("the group list");
+    groups.retain(|&g| g != group);
+    drop(groups);
     let _ = writer.join();
     let stdout = stdout.join().expect("reader thread");
     let stderr = stderr.join().expect("reader thread");

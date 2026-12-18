@@ -34,6 +34,7 @@
 //! (see "Trace sets" in `docs/dev/oracle.md`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::process::Limits;
@@ -88,6 +89,8 @@ pub struct Oracle<B> {
     truths: KnownTruths,
     spot_limits: Limits,
     counters: Counters,
+    /// Where [`Oracle::check`] copies the counters after each query.
+    published: Option<&'static Mutex<Counters>>,
     /// Whether tiers 1 and 2 run.
     cheap_tiers: bool,
     /// What [`Oracle::check_all`]'s Spot execs found, by canonical query,
@@ -122,6 +125,7 @@ impl<B: Backend> Oracle<B> {
             truths: KnownTruths::new(words),
             spot_limits,
             counters: Counters::default(),
+            published: None,
             cheap_tiers: true,
             batch: HashMap::new(),
             learned: None,
@@ -145,6 +149,12 @@ impl<B: Backend> Oracle<B> {
     /// The counters so far.
     pub fn counters(&self) -> Counters {
         self.counters
+    }
+
+    /// Copies the counters to `to` after each query from now on, for a
+    /// thread that reports them while this one runs.
+    pub fn publish_counters(&mut self, to: &'static Mutex<Counters>) {
+        self.published = Some(to);
     }
 
     /// The back end, for its own counts.
@@ -285,6 +295,15 @@ impl<B: Backend> Oracle<B> {
 
     /// Decides whether the model satisfies `formula`, cheapest tier first.
     pub fn check(&mut self, formula: &Formula) -> Verdict {
+        let verdict = self.decide(formula);
+        if let Some(published) = self.published {
+            *published.lock().expect("the published counters") = self.counters;
+        }
+        verdict
+    }
+
+    /// [`Oracle::check`], before its counters are published.
+    fn decide(&mut self, formula: &Formula) -> Verdict {
         self.counters.queries += 1;
         let key = formula.canonical_shared(&mut self.canonical);
         if let Some(verdict) = self.memo.get(&key) {
