@@ -20,6 +20,8 @@
 //! [`Params::archive_parents`] lets that archive breed.
 //! [`Params::semantic_dedup`] keeps one member per semantic class at each
 //! selection, against the population's crowding.
+//! [`Params::mutate_first`] swaps the two breeding steps and crosses only
+//! with a partner distinct from the parent.
 //!
 //! Three of PEREDUR's order-directed features are opt-in arms here, each off
 //! by default: [`Steering::Gated`] picks the monotone direction from the
@@ -110,6 +112,11 @@ pub struct Params {
     /// [`SIMILARITY`], and ranks the others after every class's best, the
     /// member most similar to φ. [`random_search`] ignores this.
     pub semantic_dedup: bool,
+    /// Whether a slot mutates its parent first and crosses the mutant
+    /// second, as PEREDUR does, with a partner that is distinct from the
+    /// parent: one whose [`Formula::canonical`] form differs. Off, a slot
+    /// crosses first and its partner can be the parent or a copy of it.
+    pub mutate_first: bool,
 }
 
 impl Params {
@@ -128,6 +135,7 @@ impl Params {
             archive: false,
             archive_parents: 0.0,
             semantic_dedup: false,
+            mutate_first: false,
         }
     }
 }
@@ -143,8 +151,9 @@ pub enum Steering {
     Weaken,
     /// From the parent's status, as PEREDUR's `direction_gated`: a parent
     /// that holds strengthens and any other weakens. An unknown verdict
-    /// scores below 1, so its parent weakens. A child that was crossed keeps the coin, since its
-    /// first parent's status says little about it.
+    /// scores below 1, so its parent weakens. A child that was crossed before its
+    /// mutation keeps the coin, since its first parent's status says little
+    /// about it. Under [`Params::mutate_first`] there is no such child.
     Gated,
 }
 
@@ -468,7 +477,8 @@ fn draw_parents(len: usize, n: usize, rng: &mut Rng) -> Vec<usize> {
 /// is crossed with a partner drawn uniformly from `partners` at
 /// `params.crossover_rate`, mutated at [`MUTATION_RATE`] with monotone
 /// share `params.p_monotone` in the direction `params.steering` gives, then
-/// simplified.
+/// simplified. Under `params.mutate_first` the mutation comes first, and
+/// [`distinct_partner`] draws the partner; a slot without one is not crossed.
 /// Crossover and mutation interleave per slot, so this stays one pass.
 fn breed(
     parents: &[&Scored],
@@ -480,7 +490,7 @@ fn breed(
     let mut offspring = Vec::with_capacity(parents.len());
     for parent in parents {
         let mut child = parent.formula.clone();
-        let crossed = rng.chance(params.crossover_rate);
+        let crossed = !params.mutate_first && rng.chance(params.crossover_rate);
         if crossed {
             let partner = rng.below(partners.len());
             child = crossover(&child, &partners[partner].formula, rng);
@@ -495,9 +505,35 @@ fn breed(
         if rng.chance(MUTATION_RATE) {
             child = mutate(&child, atoms, params.p_monotone, forced, params.rules, rng);
         }
+        if params.mutate_first && rng.chance(params.crossover_rate) {
+            if let Some(partner) = distinct_partner(&parent.formula, partners, rng) {
+                child = crossover(&child, partner, rng);
+            }
+        }
         offspring.push(child.simplify());
     }
     offspring
+}
+
+/// A member of `partners` drawn uniformly from those whose canonical form
+/// differs from `parent`'s, or `None`, with no draw, when there is none.
+/// Comparing formulas and not slots matters because [`select`] replicates
+/// survivors: another slot often holds the same formula. A partner held in
+/// several slots keeps a chance per slot, as in the default order, and a
+/// parent drawn from outside `partners` needs no index.
+fn distinct_partner<'a>(
+    parent: &Formula,
+    partners: &'a [Scored],
+    rng: &mut Rng,
+) -> Option<&'a Formula> {
+    let own = parent.canonical();
+    let others: Vec<&Formula> = (partners.iter().map(|p| &p.formula))
+        .filter(|f| f.canonical() != own)
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(others[rng.below(others.len())])
 }
 
 /// The filters before scoring, in PEREDUR's order: drop repeats up to
@@ -1905,6 +1941,105 @@ mod tests {
                 })
                 .collect();
             assert_eq!(bred, expected);
+        }
+    }
+
+    /// The parents, rates and steering of the two breeding-order tests: both
+    /// steps fire often, and a gated rewrite shows which status it read.
+    fn order_params(mutate_first: bool) -> Params {
+        Params {
+            crossover_rate: 0.5,
+            p_monotone: 1.0,
+            steering: Steering::Gated,
+            mutate_first,
+            ..Params::new(1, 3)
+        }
+    }
+
+    #[test]
+    fn the_default_order_keeps_its_random_stream() {
+        // The draws of the order before `mutate_first` existed, written out:
+        // chance, partner from every slot, graft, then the mutation.
+        assert!(!Params::new(1, 1).mutate_first);
+        let atoms: Vec<Arc<str>> = ["a", "b"].into_iter().map(Arc::from).collect();
+        let pool = vec![scored("G (a -> X b)", 0.0, 1.0), scored("F b", 1.0, 0.2)];
+        let parents: Vec<&Scored> = vec![&pool[0], &pool[1], &pool[0]];
+        let params = order_params(false);
+        for seed in 0..200 {
+            let mut bred_rng = Rng::new(seed);
+            let bred = breed(&parents, &pool, &atoms, &params, &mut bred_rng);
+            let mut rng = Rng::new(seed);
+            for (parent, bred) in parents.iter().zip(bred) {
+                let mut child = parent.formula.clone();
+                let mut forced = Some(if parent.holds() {
+                    Direction::Strengthen
+                } else {
+                    Direction::Weaken
+                });
+                if rng.chance(0.5) {
+                    let partner = rng.below(pool.len());
+                    child = crossover(&child, &pool[partner].formula, &mut rng);
+                    forced = None;
+                }
+                child = mutate(&child, &atoms, 1.0, forced, params.rules, &mut rng);
+                assert_eq!(bred, child.simplify());
+            }
+            assert_eq!(bred_rng.below(1 << 40), rng.below(1 << 40));
+        }
+    }
+
+    #[test]
+    fn mutate_first_gates_every_mutation_and_then_crosses_a_distinct_partner() {
+        // Slot 0 and slot 2 hold one formula, so either one's only partner
+        // is slot 1.
+        let atoms: Vec<Arc<str>> = ["a", "b"].into_iter().map(Arc::from).collect();
+        let pool = vec![
+            scored("G (a -> X b)", 0.0, 1.0),
+            scored("F b", 1.0, 0.2),
+            scored("G (a -> X !!b)", 0.0, 1.0),
+        ];
+        let parents: Vec<&Scored> = pool.iter().collect();
+        let params = order_params(true);
+        let mut crossed = 0;
+        for seed in 0..200 {
+            let bred = breed(&parents, &pool, &atoms, &params, &mut Rng::new(seed));
+            let mut rng = Rng::new(seed);
+            for (slot, bred) in bred.into_iter().enumerate() {
+                let (forced, partners): (_, &[usize]) = match slot {
+                    1 => (Direction::Strengthen, &[0, 2]),
+                    _ => (Direction::Weaken, &[1]),
+                };
+                let parent = &pool[slot].formula;
+                let mut child = mutate(parent, &atoms, 1.0, Some(forced), params.rules, &mut rng);
+                if rng.chance(0.5) {
+                    let partner = partners[rng.below(partners.len())];
+                    child = crossover(&child, &pool[partner].formula, &mut rng);
+                    crossed += 1;
+                }
+                assert_eq!(bred, child.simplify());
+            }
+        }
+        assert!(crossed > 200, "{crossed}");
+    }
+
+    #[test]
+    fn mutate_first_never_crosses_without_a_distinct_partner() {
+        // One member, or copies of one formula: the child is the mutant at
+        // any crossover rate.
+        let atoms: Vec<Arc<str>> = ["a", "b"].into_iter().map(Arc::from).collect();
+        let lone = scored("G (a -> X b)", 0.0, 1.0);
+        let params = Params {
+            crossover_rate: 1.0,
+            ..order_params(true)
+        };
+        for pool in [vec![lone.clone()], vec![lone.clone(); 3]] {
+            for seed in 0..50 {
+                let bred = breed(&[&pool[0]], &pool, &atoms, &params, &mut Rng::new(seed));
+                let mut rng = Rng::new(seed);
+                let weaken = Some(Direction::Weaken);
+                let mutant = mutate(&lone.formula, &atoms, 1.0, weaken, params.rules, &mut rng);
+                assert_eq!(bred, [mutant.simplify()]);
+            }
         }
     }
 
