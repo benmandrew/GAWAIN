@@ -132,6 +132,12 @@ pub(crate) struct Program {
 
 impl Program {
     /// Compiles `formula`, reading atoms by their index in `atoms`.
+    ///
+    /// Precondition: `formula.n_subformulae() < 2^59`. The program has one
+    /// 16-byte [`Op`] per occurrence of a subformula, so a larger formula,
+    /// which only repeated sharing of subtrees can build, panics with
+    /// "capacity overflow". Parsed formulas are no larger than their text,
+    /// and the search caps its candidates at a multiple of φ's size.
     pub(crate) fn new(formula: &Formula, atoms: &[Arc<str>]) -> Self {
         fn walk(f: &Formula, atoms: &[Arc<str>], ops: &mut Vec<Op>) {
             match f.node() {
