@@ -135,7 +135,8 @@ pub(super) fn mtdfa_blocks(stdout: &str) -> impl Iterator<Item = &str> {
 /// four at a time, each under the same `limits`, and a pair
 /// whose own exec fails reads as not proved. One hard pair then costs one
 /// more limit and leaves the rest decided. The error of the failed batch,
-/// if any, comes back with the answers.
+/// if any, comes back with the answers. Past the cutoff
+/// ([`process::set_cutoff`]) nothing is retried.
 pub fn implications_each(
     pairs: &[(&Formula, &Formula)],
     semantics: Semantics,
@@ -145,6 +146,9 @@ pub fn implications_each(
         Ok(proved) => return (proved, None),
         Err(error) => error,
     };
+    if process::past_cutoff() {
+        return (vec![false; pairs.len()], Some(error));
+    }
     let next = AtomicUsize::new(0);
     let mut proved = vec![false; pairs.len()];
     std::thread::scope(|scope| {

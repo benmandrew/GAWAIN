@@ -21,6 +21,9 @@
 //! fixed limits of one run, a repeat ended `Unknown` every time it was
 //! measured, and on four BEEM models repeats took 33–82% of a run's wall
 //! time (see "Unknown verdicts" in `docs/dev/oracle-measurements.md`).
+//! An `Unknown` given once the run's cutoff has come
+//! ([`super::process::set_cutoff`]) is the exception: it says nothing about
+//! the formula, so a later phase with a later cutoff asks again.
 //! `Unknown` feeds no other tier. See "Recommended oracle" in
 //! `docs/dev/oracle-performance.md`, `docs/dev/oracle.md` and the eviction
 //! measurements in `docs/dev/oracle-measurements.md`.
@@ -37,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::process::Limits;
+use super::process::{past_cutoff, Limits};
 use super::spot::{implications, syntactic_implications};
 use super::{Backend, KnownTruths, Lasso, LassoCache, Semantics, Verdict, Words};
 use crate::ltl::{CanonicalMemo, Formula};
@@ -347,7 +350,9 @@ impl<B: Backend> Oracle<B> {
                 }
             }
         };
-        self.memo.insert(key, verdict.clone());
+        if !(matches!(verdict, Verdict::Unknown(_)) && past_cutoff()) {
+            self.memo.insert(key, verdict.clone());
+        }
         verdict
     }
 
