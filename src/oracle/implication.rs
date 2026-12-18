@@ -27,12 +27,15 @@ use std::sync::Arc;
 
 use crate::ltl::Formula;
 
-use super::{Lasso, Valuation};
+use super::{Lasso, Packed, Valuation};
 
 /// The number of sampled words, and so of bits in a [`Fingerprint`].
 const N_WORDS: usize = 256;
 const MAX_PREFIX: u64 = 2;
 const MAX_CYCLE: u64 = 3;
+/// The longest word of [`Words::sample_finite`], as long as the longest
+/// lasso.
+const MAX_FINITE: u64 = MAX_PREFIX + MAX_CYCLE;
 
 /// A fixed sample of lasso words over the model's atoms. Two fingerprints
 /// can be compared only when they come from the same sample.
@@ -62,6 +65,32 @@ impl Words {
             })
             .collect();
         Words { words }
+    }
+
+    /// [`Words::sample`], but with finite words of 1 to [`MAX_FINITE`]
+    /// positions, which are the only words that say anything about an
+    /// implication under LTLf.
+    pub(crate) fn sample_finite<I>(atoms: I, seed: u64) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Arc<str>>,
+    {
+        let atoms: Valuation = atoms.into_iter().map(Into::into).collect();
+        let mut rng = SplitMix64(seed);
+        let words = (0..N_WORDS)
+            .map(|_| {
+                let len = 1 + rng.below(MAX_FINITE);
+                Lasso::finite(rng.positions(&atoms, len)).expect("a position")
+            })
+            .collect();
+        Words { words }
+    }
+
+    /// The words packed over `atoms`.
+    pub(crate) fn packed(&self, atoms: &[Arc<str>]) -> Vec<Packed> {
+        (self.words.iter())
+            .filter_map(|word| Packed::new(word, atoms))
+            .collect()
     }
 
     /// The words that satisfy `formula`, as a bitset.

@@ -654,6 +654,11 @@ fn search_on<B: Backend>(
             "pruning_pairs",
             &outcome.pruning_pairs.to_string(),
         );
+        field(
+            &mut out,
+            "pruning_refuted",
+            &outcome.pruning_refuted.to_string(),
+        );
     }
     repairs.push(']');
     field(&mut out, "repairs", &repairs);
