@@ -53,7 +53,7 @@ pub use rng::Rng;
 pub use crate::count::Objectives;
 use crate::count::{Counter, Counts, Drift};
 use crate::ltl::{BinaryOp, CanonicalMemo, Formula, Node, UnaryOp};
-use crate::oracle::process::Limits;
+use crate::oracle::process::{cut_calls, cutoff, past_cutoff, set_cutoff, Limits};
 use crate::oracle::{
     implications_each, simplifications, Backend, Oracle, Packed, Semantics, Verdict,
 };
@@ -317,6 +317,12 @@ pub struct Budget {
     pub archive: usize,
     /// One entry per generation, φ's own score being generation 0.
     pub progress: Vec<Progress>,
+    /// Whether the cutoff ([`set_cutoff`]) ended the search before its last
+    /// generation.
+    pub stopped: bool,
+    /// Whether it came during a generation, which was then discarded and
+    /// counts nowhere in this record.
+    pub discarded: bool,
 }
 
 /// How far a search had come once a generation's candidates were scored and
@@ -331,6 +337,14 @@ pub struct Progress {
 }
 
 impl Budget {
+    /// Whether the cutoff has come, which ends the search. `bred` says
+    /// whether it is asked after a generation was bred and scored.
+    fn stops(&mut self, bred: bool) -> bool {
+        self.stopped = past_cutoff();
+        self.discarded = bred && self.stopped;
+        self.stopped
+    }
+
     /// Ends a generation after which `holders` distinct holders are known.
     fn end_generation(&mut self, holders: usize) {
         self.archive = holders;
@@ -383,6 +397,10 @@ fn pool_archive(
 /// population is pooled with every distinct holder seen and cut again
 /// by [`select`]; the archive breeds nothing, so the run and its
 /// budget are those of the search without it.
+///
+/// Once the time of [`set_cutoff`] has come the search breeds no more and
+/// discards a generation not yet scored and filtered, whose missing answers
+/// would read as failures ([`Budget::stopped`]). So does [`random_search`].
 pub fn search<B: Backend>(
     phi: &Formula,
     oracle: &mut Oracle<B>,
@@ -426,6 +444,9 @@ pub fn search<B: Backend>(
             params.semantic_dedup,
         );
         for _ in 0..params.generations {
+            if budget.stops(false) {
+                break;
+            }
             let parents: Vec<&Scored> = (population.iter())
                 .map(|member| {
                     if archive.members.is_empty() || !rng.chance(params.archive_parents) {
@@ -436,10 +457,14 @@ pub fn search<B: Backend>(
                 })
                 .collect();
             let offspring = filter(breed(&parents, &population, &atoms, &params, rng), phi);
-            budget.bred += parents.len();
-            budget.scored += offspring.len();
-            let scored = score(offspring, phi, oracle, counting);
-            let kept = drop_valid(scored, invariant, oracle.semantics(), spot_limits);
+            let (bred, scored) = (parents.len(), offspring.len());
+            let offspring = score(offspring, phi, oracle, counting);
+            let kept = drop_valid(offspring, invariant, oracle.semantics(), spot_limits);
+            if budget.stops(true) {
+                break;
+            }
+            budget.bred += bred;
+            budget.scored += scored;
             archive.record(&kept);
             budget.end_generation(archive.members.len());
             if let Some(demoter) = &demoter {
@@ -513,13 +538,20 @@ pub fn random_search<B: Backend>(
         budget.end_generation(holders);
         params.record(|spent| spent.budget = budget.clone());
         for _ in 0..params.generations {
+            if budget.stops(false) {
+                break;
+            }
             let drawn = draw_parents(archive.len(), params.population, rng);
             let parents: Vec<&Scored> = drawn.into_iter().map(|i| &archive[i]).collect();
             let offspring = filter(breed(&parents, &archive, &atoms, &params, rng), phi);
-            budget.bred += parents.len();
-            budget.scored += offspring.len();
-            let scored = score(offspring, phi, oracle, counting);
-            let kept = drop_valid(scored, invariant, oracle.semantics(), spot_limits);
+            let (bred, scored) = (parents.len(), offspring.len());
+            let offspring = score(offspring, phi, oracle, counting);
+            let kept = drop_valid(offspring, invariant, oracle.semantics(), spot_limits);
+            if budget.stops(true) {
+                break;
+            }
+            budget.bred += bred;
+            budget.scored += scored;
             archive.extend(
                 kept.into_iter()
                     .filter(|s| seen.insert(s.formula.canonical_shared(&mut memo)))
@@ -886,6 +918,27 @@ pub struct Gate {
     /// From [`gate_climbed`], what [`gate`] gives for the same population,
     /// recorded just before the climb, with the time the gate had taken.
     pub before_climb: Option<(Box<Gate>, Duration)>,
+    /// What the cutoff left undone.
+    pub cut: GateCut,
+}
+
+/// What a gate left undone because the time of [`set_cutoff`] came. Every
+/// repair of such a gate still has M ⊨ φ' proved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateCut {
+    /// Whether the first step was cut, so that a repair can be valid modulo
+    /// the invariant, imply ¬φ, or be a weakening that is not flagged.
+    pub filter: bool,
+    /// The pairs of the maximality step that went to Spot in a cut batch, so
+    /// that a repair can be dominated by another.
+    pub unchecked_pairs: usize,
+    /// Whether the vacuity flags or the simplified forms were cut.
+    pub flags: bool,
+    /// Whether the climb stopped early. Every step it had taken was proved.
+    pub climb_stopped: bool,
+    /// Whether the maximality step after the climb was cut, so that the
+    /// repairs are those from before the climb.
+    pub climb_discarded: bool,
 }
 
 /// The cost of the gate's vacuity flags.
@@ -1135,6 +1188,10 @@ pub fn gate_climbed<B: Backend>(
 /// [`gate_climbed`], with the words, the site pairs and the r ⇒ c-first
 /// order off when `witnesses` is false, which is the plain path the tests
 /// compare against.
+///
+/// Under a cutoff the climb may take half of the time left, which keeps the
+/// other half for the maximality step that follows it. Past that it takes no
+/// step, since r ⇒ c left undecided would read as strict.
 #[allow(clippy::too_many_arguments)]
 fn gate_climbed_with<B: Backend>(
     phi: &Formula,
@@ -1169,9 +1226,15 @@ fn gate_climbed_with<B: Backend>(
         errors: gate.errors.clone(),
         pruning_pairs: gate.pruning_pairs,
         pruning_refuted: gate.pruning_refuted,
+        cut: gate.cut,
         ..Gate::default()
     };
     finish(&mut before, oracle, limits);
+    let end = cutoff();
+    set_cutoff(end.map(|at| {
+        let now = Instant::now();
+        now + at.saturating_duration_since(now) / 2
+    }));
     gate.before_climb = Some((Box::new(before), started.elapsed()));
     let literals: Vec<Formula> = phi
         .atoms()
@@ -1222,6 +1285,10 @@ fn gate_climbed_with<B: Backend>(
             let mut best = None;
             let mut holding: Vec<(usize, &Formula)> = Vec::new();
             for (i, (_, site, c)) in fresh.iter().enumerate() {
+                if past_cutoff() {
+                    gate.cut.climb_stopped = true;
+                    break;
+                }
                 // Whether c holds or not, a word of φ ∧ r that it fails on
                 // shows it is no step, so no model checking is needed.
                 if refuter.refutes(&words, c) {
@@ -1296,7 +1363,11 @@ fn gate_climbed_with<B: Backend>(
                         .find(|(_, proved)| proved[0] && !proved[1])
                         .map(|(&(_, c), _)| c.clone())
                 };
-                if best.is_some() {
+                if past_cutoff() {
+                    best = None;
+                    gate.cut.climb_stopped = true;
+                }
+                if best.is_some() || gate.cut.climb_stopped {
                     break;
                 }
                 holding.clear();
@@ -1312,7 +1383,11 @@ fn gate_climbed_with<B: Backend>(
         if current != repair.formula && !tops.contains(&current) {
             tops.push(current);
         }
+        if gate.cut.climb_stopped {
+            break;
+        }
     }
+    set_cutoff(end);
     let mut pool: Vec<Scored> = repairs
         .iter()
         .map(|r| Scored {
@@ -1325,6 +1400,7 @@ fn gate_climbed_with<B: Backend>(
         |_| {},
         |counting| score(tops, phi, oracle, counting),
     ));
+    let cut = std::mem::take(&mut gate.cut);
     gate.repairs = survivors(
         phi,
         &pool,
@@ -1336,6 +1412,13 @@ fn gate_climbed_with<B: Backend>(
         &mut refuter,
         &mut gate,
     );
+    let discarded = gate.cut.filter || gate.cut.unchecked_pairs > 0;
+    if discarded {
+        gate.repairs = repairs;
+        gate.cut = cut;
+    }
+    gate.cut.climb_stopped = cut.climb_stopped;
+    gate.cut.climb_discarded = discarded;
     finish(&mut gate, oracle, limits);
     (gate, counts)
 }
@@ -1405,7 +1488,9 @@ fn survivors(
             ]
         })
         .collect();
+    let calls = cut_calls();
     let (proved, error) = implications_each(&pairs, semantics, limits);
+    gate.cut.filter = cut_calls() > calls;
     gate.errors.extend(error);
     let mut candidates: Vec<Repair> = holding
         .iter()
@@ -1437,7 +1522,11 @@ fn survivors(
     let formulas: Vec<Formula> = candidates.iter().map(|r| r.formula.clone()).collect();
     let mut prints = Prints::new(&formulas, refuter);
     let kept = maximal_set(candidates.len(), &shares, |pairs| {
+        let calls = cut_calls();
         let (proved, asked, error) = prints.ask(pairs, refuter, pruning);
+        if cut_calls() > calls {
+            gate.cut.unchecked_pairs += asked;
+        }
         gate.pruning_pairs += asked;
         gate.pruning_refuted += pairs.len() - asked;
         gate.errors.extend(error);
@@ -1456,6 +1545,7 @@ fn survivors(
 /// `limits`.
 fn finish<B: Backend>(gate: &mut Gate, oracle: &mut Oracle<B>, limits: Limits) {
     let semantics = oracle.semantics();
+    let calls = cut_calls();
     for repair in &mut gate.repairs {
         repair.vacuity = vacuity(&repair.formula, oracle, &mut gate.vacuity);
     }
@@ -1472,6 +1562,7 @@ fn finish<B: Backend>(gate: &mut Gate, oracle: &mut Oracle<B>, limits: Limits) {
     for (i, repair) in gate.repairs.iter_mut().enumerate() {
         repair.simplified = simplified(&repair.formula, texts.get(i).map(String::as_str));
     }
+    gate.cut.flags = cut_calls() > calls;
 }
 
 /// How a repair reads once simplified, from `spot`, Spot's text for it.

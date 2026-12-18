@@ -16,7 +16,7 @@
 //!     [--demotion off|on] [--climb off|on] [--archive off|on]
 //!     [--archive-parents R] [--semantic-dedup off|on]
 //!     [--mutate-first off|on]
-//!     [--abstraction on|off] [--log-queries PATH]
+//!     [--abstraction on|off] [--log-queries PATH] [--deadline SECS]
 //! ```
 //!
 //! - `nuxmv`: `--model` is an SMV file, `--atoms` its DEFINEs and `--ltl`
@@ -90,6 +90,13 @@
 //! run writes on SIGTERM before it exits with status 143: that line has the
 //! counters so far, and `null` for what the rest of the run would have
 //! given, `repairs` included ("Killed runs" in `docs/dev/search.md`).
+//!
+//! `--deadline SECS` is the wall time from the start by which the run has
+//! written its output ([`Deadline`]). The search stops before it, which
+//! makes `stopped_by` `deadline`, and near it the gate and the climb leave
+//! their open questions undecided. The JSON line then has a `deadline`
+//! object that says what was left out ("Run deadline" in
+//! `docs/dev/search.md`).
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -105,7 +112,7 @@ use gawain::mcc::{properties, Net};
 use gawain::oracle::abstraction::Abstraction;
 use gawain::oracle::explicit::Explicit;
 use gawain::oracle::nuxmv::{exclusive_groups, Nuxmv};
-use gawain::oracle::process::{on_sigterm, Limits};
+use gawain::oracle::process::{cut_calls, on_sigterm, set_cutoff, Limits};
 use gawain::oracle::spin::Spin;
 use gawain::oracle::tapaal::Tapaal;
 use gawain::oracle::traces::TraceSet;
@@ -114,11 +121,11 @@ use gawain::oracle::{
 };
 use gawain::rers::Model;
 use gawain::search::{
-    gate, gate_climbed, invariant, random_search, search, Budget, ClimbCounts, GradeCounts, Params,
-    Repair, Rng, RuleSet, Spent, Status, Steering,
+    gate, gate_climbed, invariant, random_search, search, Budget, ClimbCounts, GateCut,
+    GradeCounts, Params, Repair, Rng, RuleSet, Spent, Status, Steering,
 };
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--archive-parents R] [--semantic-dedup off|on] [--mutate-first off|on] [--abstraction on|off] [--log-queries PATH]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--archive-parents R] [--semantic-dedup off|on] [--mutate-first off|on] [--abstraction on|off] [--log-queries PATH] [--deadline SECS]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -210,6 +217,61 @@ impl Live {
     }
 }
 
+/// The times of a run under `--deadline`, as PEREDUR's `"finish"` mode
+/// sets them. The search stops a reserve before the deadline: a twentieth
+/// of it, between 30 and 600 s, and at most half of it. The last tool call
+/// ends a margin before it, for the work in process that nothing interrupts:
+/// a tenth of the reserve, between 5 and 60 s, and at most half of it.
+struct Deadline {
+    limit: Duration,
+    stop: Duration,
+    end: Duration,
+}
+
+impl Deadline {
+    fn new(limit: Duration) -> Self {
+        let within =
+            |x: Duration, low, high| x.clamp(Duration::from_secs(low), Duration::from_secs(high));
+        let reserve = within(limit / 20, 30, 600).min(limit / 2);
+        let margin = within(reserve / 10, 5, 60).min(reserve / 2);
+        Deadline {
+            limit,
+            stop: limit - reserve,
+            end: limit - margin,
+        }
+    }
+
+    /// The `deadline` object of the JSON line.
+    fn json(&self, budget: &Budget, cut: &GateCut) -> String {
+        let discarded = match budget.discarded {
+            true => budget.progress.len().to_string(),
+            false => "null".to_string(),
+        };
+        let mut out = String::from("{");
+        field(&mut out, "limit", &seconds(self.limit));
+        field(&mut out, "stop", &seconds(self.stop));
+        field(&mut out, "end", &seconds(self.end));
+        field(&mut out, "stopped_search", &budget.stopped.to_string());
+        field(&mut out, "discarded_generation", &discarded);
+        field(&mut out, "cut_calls", &cut_calls().to_string());
+        field(&mut out, "filter_cut", &cut.filter.to_string());
+        field(
+            &mut out,
+            "unchecked_pairs",
+            &cut.unchecked_pairs.to_string(),
+        );
+        field(&mut out, "flags_cut", &cut.flags.to_string());
+        field(&mut out, "climb_stopped", &cut.climb_stopped.to_string());
+        field(
+            &mut out,
+            "climb_discarded",
+            &cut.climb_discarded.to_string(),
+        );
+        out.pop();
+        out + "}"
+    }
+}
+
 #[derive(Default)]
 struct Args {
     backend: String,
@@ -239,6 +301,7 @@ struct Args {
     mutate_first: bool,
     abstraction: Option<bool>,
     log_queries: Option<String>,
+    deadline: Option<Deadline>,
 }
 
 /// What `--initial` asks of the initial-state predicate.
@@ -342,6 +405,12 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err(format!("--abstraction {value}: on or off")),
                 }
             }
+            "--deadline" => {
+                args.deadline = match number()? {
+                    0 => return Err("--deadline needs at least 1 s".into()),
+                    n => Some(Deadline::new(Duration::from_secs(n))),
+                }
+            }
             "--log-queries" => args.log_queries = Some(value.clone()),
             "--archive-parents" => args.archive_parents = rate()?,
             "--demotion" | "--climb" | "--archive" | "--semantic-dedup" | "--mutate-first" => {
@@ -422,6 +491,7 @@ fn run() -> Result<(), String> {
     let args = parse_args()?;
     let start = Instant::now();
     on_sigterm(move || LIVE.print_killed(start));
+    set_cutoff(args.deadline.as_ref().map(|d| start + d.end));
     let limits = Limits {
         timeout: Duration::from_secs(args.timeout),
         memory_bytes: args.memory_mb << 20,
@@ -604,6 +674,9 @@ fn search_on<B: Backend>(
     let mut grading = Default::default();
     let mut search_wall = 0.0;
     let mut gate_wall = 0.0;
+    let mut stopped = "null";
+    let mut spent = Budget::default();
+    let mut cut = GateCut::default();
     if class != "satisfied" {
         let params = Params {
             status: args.status.unwrap_or_default(),
@@ -623,6 +696,7 @@ fn search_on<B: Backend>(
         let mut counter = Counter::new(&phi, oracle.semantics(), SEARCH_LIMITS)
             .with_side(args.side)
             .with_objectives(args.objectives);
+        set_cutoff(args.deadline.as_ref().map(|d| start + d.stop));
         let searched = Instant::now();
         let run = if args.random { random_search } else { search };
         let (population, counts, budget) = run(
@@ -635,6 +709,11 @@ fn search_on<B: Backend>(
             &mut rng,
         );
         search_wall = searched.elapsed().as_secs_f64();
+        set_cutoff(args.deadline.as_ref().map(|d| start + d.end));
+        stopped = match budget.stopped {
+            true => "\"deadline\"",
+            false => "\"generations\"",
+        };
         grading = counts;
         budget_fields(&mut out, &budget, start);
         count_fields(&mut out, &counter.counts(), true);
@@ -688,6 +767,8 @@ fn search_on<B: Backend>(
             "climb_site_skipped",
             &climbed.site_skipped.to_string(),
         );
+        cut = outcome.cut;
+        spent = budget;
         let semantics = oracle.semantics();
         repairs = repairs_json(&outcome.repairs, &trivial_at_start, semantics);
         field(&mut out, "gate_errors", &errors_json(&outcome.errors));
@@ -715,11 +796,10 @@ fn search_on<B: Backend>(
         field(&mut out, "pre_climb", &before);
     }
     field(&mut out, "repairs", &repairs);
-    let stopped = match class.as_str() {
-        "satisfied" => "null",
-        _ => "\"generations\"",
-    };
     field(&mut out, "stopped_by", stopped);
+    if let Some(deadline) = &args.deadline {
+        field(&mut out, "deadline", &deadline.json(&spent, &cut));
+    }
     oracle_fields(&mut out, &oracle.counters(), &grading);
     report(&oracle.backend().inner, &mut out);
     field(&mut out, "search_wall", &format!("{search_wall:.3}"));
@@ -811,7 +891,8 @@ fn seconds(time: Duration) -> String {
 }
 
 /// `repairs` as a JSON array, each marked with whether `trivial_at_start`,
-/// I ∧ Init, implies it when that was found, in one batch.
+/// I ∧ Init, implies it when that was found, in one batch. A batch that the
+/// deadline cut leaves the mark out, since it would read as "not trivial".
 fn repairs_json(
     repairs: &[Repair],
     trivial_at_start: &Option<Formula>,
@@ -821,8 +902,10 @@ fn repairs_json(
         Some(both) => {
             let pairs: Vec<(&Formula, &Formula)> =
                 repairs.iter().map(|r| (both, &r.formula)).collect();
+            let calls = cut_calls();
             let (proved, _) = implications_each(&pairs, semantics, GATE_LIMITS);
-            proved.into_iter().map(Some).collect()
+            let cut = cut_calls() > calls;
+            (proved.into_iter()).map(|p| (!cut).then_some(p)).collect()
         }
         None => vec![None; repairs.len()],
     };

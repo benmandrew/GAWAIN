@@ -6,13 +6,15 @@
 //! since tools such as `pan` and `gcc` start children of their own. A
 //! timeout or a death by signal is a [`RunError`], which a back end reports
 //! as `Verdict::Unknown`, never as a verdict. [`on_sigterm`] lets a program
-//! end on SIGTERM with its children killed and its counters written. See "Persistent processes,
+//! end on SIGTERM with its children killed and its counters written, and
+//! [`set_cutoff`] gives every call one time to be over by. See "Persistent processes,
 //! parallelism and resource limits" in `docs/dev/oracle-performance.md`.
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -52,6 +54,9 @@ pub enum RunError {
     /// The child died of this signal, for example `SIGXCPU` from the CPU
     /// limit or `SIGKILL` from an out-of-memory killer.
     Signalled(i32),
+    /// The time of [`set_cutoff`] came first: the child's group was killed
+    /// then, or the child was never started.
+    Cut,
 }
 
 impl fmt::Display for RunError {
@@ -60,6 +65,7 @@ impl fmt::Display for RunError {
             RunError::Spawn(e) => write!(f, "cannot start the tool: {e}"),
             RunError::TimedOut(t) => write!(f, "timed out after {t:?}"),
             RunError::Signalled(s) => write!(f, "killed by signal {s}"),
+            RunError::Cut => write!(f, "cut by the run's deadline"),
         }
     }
 }
@@ -68,6 +74,34 @@ impl std::error::Error for RunError {}
 
 /// The process groups of the children now running.
 static GROUPS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+/// The time of [`set_cutoff`].
+static CUTOFF: Mutex<Option<Instant>> = Mutex::new(None);
+/// The calls that gave [`RunError::Cut`].
+static CUT: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the time by which every later [`run`] of this process is over, or
+/// none, which is the state at the start. A call still running then is
+/// killed, and a call made after it starts nothing. Both give
+/// [`RunError::Cut`]. A call already running keeps the time it started with.
+pub fn set_cutoff(at: Option<Instant>) {
+    *CUTOFF.lock().expect("the cutoff") = at;
+}
+
+/// The time of [`set_cutoff`].
+pub fn cutoff() -> Option<Instant> {
+    *CUTOFF.lock().expect("the cutoff")
+}
+
+/// Whether the time of [`set_cutoff`] has come.
+pub fn past_cutoff() -> bool {
+    cutoff().is_some_and(|at| Instant::now() >= at)
+}
+
+/// How many calls have given [`RunError::Cut`].
+pub fn cut_calls() -> u64 {
+    CUT.load(Ordering::Relaxed)
+}
 
 /// On SIGTERM, kills every running child with its process group, calls
 /// `report`, and exits with status 143. Call it before the program starts
@@ -124,6 +158,14 @@ fn set_sigterm(how: libc::c_int) {
 /// Whatever the outcome, every process left in the child's group is killed
 /// before this returns.
 pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output, RunError> {
+    let cutoff = cutoff();
+    let cut = || {
+        CUT.fetch_add(1, Ordering::Relaxed);
+        RunError::Cut
+    };
+    if cutoff.is_some_and(|at| Instant::now() >= at) {
+        return Err(cut());
+    }
     // RLIMIT_CPU has whole-second resolution; the wall-clock timeout is the
     // real bound and the CPU limit only a backstop if this process dies.
     let cpu_secs = limits.timeout.as_secs() + 1;
@@ -171,7 +213,9 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
     let stdout = reader(child.stdout.take().expect("stdout is piped"));
     let stderr = reader(child.stderr.take().expect("stderr is piped"));
 
-    let status = wait(&mut child, group, limits);
+    let timeout = Instant::now() + limits.timeout;
+    let end = cutoff.map_or(timeout, |at| at.min(timeout));
+    let status = wait(&mut child, group, limits, end);
     // SAFETY: killpg has no memory-safety preconditions. ESRCH (no process
     // left in the group) is the common case and is ignored.
     unsafe {
@@ -187,7 +231,10 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
     let stdout = stdout.join().expect("reader thread");
     let stderr = stderr.join().expect("reader thread");
 
-    let status = status.ok_or(RunError::TimedOut(limits.timeout))?;
+    let status = status.ok_or_else(|| match end < timeout {
+        true => cut(),
+        false => RunError::TimedOut(limits.timeout),
+    })?;
     if let Some(signal) = status.signal() {
         return Err(RunError::Signalled(signal));
     }
@@ -249,12 +296,16 @@ fn reader(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
     })
 }
 
-/// Waits for the child until `limits.timeout`, and returns `None` if it is
+/// Waits for the child until `deadline`, and returns `None` if it is
 /// still running then. The poll interval grows from 1 ms to 20 ms, so a 30 ms
 /// tool run is not rounded up much. On macOS each poll also enforces
 /// `limits.memory_bytes` on `group`.
-fn wait(child: &mut Child, group: libc::pid_t, limits: Limits) -> Option<ExitStatus> {
-    let deadline = Instant::now() + limits.timeout;
+fn wait(
+    child: &mut Child,
+    group: libc::pid_t,
+    limits: Limits,
+    deadline: Instant,
+) -> Option<ExitStatus> {
     let mut pause = Duration::from_millis(1);
     loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -269,7 +320,7 @@ fn wait(child: &mut Child, group: libc::pid_t, limits: Limits) -> Option<ExitSta
             }
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = group;
+        let _ = (group, limits);
         let now = Instant::now();
         if now >= deadline {
             return None;

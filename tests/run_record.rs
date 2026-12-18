@@ -1,8 +1,8 @@
 //! End-to-end tests of how a `search_bench` run ends early: on SIGTERM it
 //! prints one JSON line with the counters so far, exits with 143, and leaves
-//! no child behind.
+//! no child behind, and under `--deadline` it writes its repairs in time.
 //!
-//! The test of a whole search skips, with a reason on stderr, when nuXmv,
+//! The tests of a whole search skip, with a reason on stderr, when nuXmv,
 //! `ltlfilt` or `ltl2tgba` is not on `PATH`. The test of the children runs
 //! a script in place of nuXmv, since no real query is sure to be running at
 //! the moment of the signal.
@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use common::have;
+use common::{have, parse};
+use gawain::oracle::nuxmv::Nuxmv;
+use gawain::oracle::process::Limits;
+use gawain::oracle::{Backend, Verdict};
 
 const MODEL: &str = "MODULE main
 VAR req : boolean; slow : boolean; ack : boolean; late : boolean;
@@ -32,13 +35,18 @@ fn write(name: &str, text: &str) -> PathBuf {
 
 /// `search_bench` on `model` with more generations than any test waits for.
 fn endless(model: &Path) -> Command {
+    bench(model, "10000000")
+}
+
+/// `search_bench` on `model` for `generations`.
+fn bench(model: &Path, generations: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_search_bench"));
     command
         .args(["--backend", "nuxmv", "--model"])
         .arg(model)
         .args(["--atoms", "req,slow,ack,late", "--ltl", "G (req -> X ack)"])
         .args(["--seed", "4", "--status", "binary", "--climb", "on"])
-        .args(["--generations", "10000000", "--population", "20"])
+        .args(["--generations", generations, "--population", "20"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
@@ -159,4 +167,70 @@ fn alive(pid: &str) -> bool {
         .expect("run ps");
     let state = String::from_utf8_lossy(&output.stdout);
     !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+}
+
+/// The formulas of the reported repairs, the last array of that name.
+fn repairs(line: &str) -> Vec<String> {
+    let at = line.rfind("\"repairs\":[").expect("the repairs");
+    let end = line[at..].find("],\"stopped_by\"").expect("their end") + at;
+    (line[at..end].split("{\"formula\":\"").skip(1))
+        .map(|r| r[..r.find('"').unwrap()].to_string())
+        .collect()
+}
+
+fn line(mut command: Command) -> String {
+    let output = command.output().expect("run search_bench");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn a_run_with_a_deadline_writes_its_repairs_in_time() {
+    let test = "a_run_with_a_deadline_writes_its_repairs_in_time";
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
+        return;
+    }
+    let model = write("ack-deadline.smv", MODEL);
+    let started = Instant::now();
+    let mut command = endless(&model);
+    command.args(["--deadline", "10"]);
+    let line = line(command);
+    assert!(started.elapsed() < Duration::from_secs(10), "{line}");
+    assert_eq!(value(&line, "stopped_by"), "\"deadline\"");
+    assert_eq!(value(&line, "stopped_search"), "true");
+    assert_eq!(value(&line, "stop"), "5.000");
+    let repairs = repairs(&line);
+    assert!(!repairs.is_empty(), "{line}");
+    let atoms = ["req", "slow", "ack", "late"].map(String::from);
+    let limits = Limits {
+        timeout: Duration::from_secs(60),
+        memory_bytes: 4 << 30,
+    };
+    let mut nuxmv = Nuxmv::new(&model, &atoms, limits);
+    for repair in &repairs {
+        let verdict = nuxmv.check(&parse(repair));
+        assert!(matches!(verdict, Verdict::Holds), "{repair}: {verdict:?}");
+    }
+}
+
+#[test]
+fn a_deadline_not_reached_changes_nothing() {
+    let test = "a_deadline_not_reached_changes_nothing";
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
+        return;
+    }
+    let model = write("ack-far-deadline.smv", MODEL);
+    let plain = line(bench(&model, "5"));
+    let mut command = bench(&model, "5");
+    command.args(["--deadline", "3000"]);
+    let far = line(command);
+    assert!(!plain.contains("\"deadline\""), "{plain}");
+    assert!(!repairs(&plain).is_empty(), "{plain}");
+    assert_eq!(repairs(&plain), repairs(&far));
+    for name in ["stopped_by", "queries", "spot_calls", "climb_checked"] {
+        assert_eq!(value(&plain, name), value(&far, name), "{name}");
+    }
+    assert_eq!(value(&far, "stopped_search"), "false");
+    assert_eq!(value(&far, "cut_calls"), "0");
+    assert_eq!(value(&far, "climb_discarded"), "false");
 }
