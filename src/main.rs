@@ -379,11 +379,12 @@ fn run<B: Backend>(
     );
     let k = counter.counts();
     println!(
-        "count: queries={} hits={} translations={} formulas={} ganak_calls={} failures={} skipped={} time={:.2}s tool_time={:.2}s wait={:.2}s",
+        "count: queries={} hits={} translations={} formulas={} products={} ganak_calls={} failures={} skipped={} time={:.2}s tool_time={:.2}s wait={:.2}s",
         k.queries,
         k.hits,
         k.translations,
         k.formulas,
+        k.products,
         k.ganak_calls,
         k.failures,
         k.skipped,

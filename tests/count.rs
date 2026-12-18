@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::{have, parse};
 use gawain::count::{similarity_from_logs, Counter, Drift, Objectives, Side, BOUND};
-use gawain::ltl::{Formula, UnaryOp};
+use gawain::ltl::{BinaryOp, Formula, UnaryOp};
 use gawain::oracle::process::Limits;
 use gawain::oracle::{implications, Semantics};
 use gawain::search::{monotone_rewrite, Direction, Rng, RuleSet};
@@ -535,4 +535,73 @@ fn a_failed_batch_is_retried_and_a_failed_operand_spares_its_conjunction() {
     let expected = Counter::new(&phi, Semantics::Finite, limits).similarities(&easy);
     assert_eq!([found[0], found[2], found[3]], expected[..]);
     assert!(expected.iter().all(|&s| s > 0.0), "{expected:?}");
+}
+
+#[test]
+fn products_count_conjunctions_as_their_translations_do() {
+    let test = "products_count_conjunctions_as_their_translations_do";
+    if !have(&["ltlf2dfa"], test) {
+        return;
+    }
+    // Random pairs, and a φ with an atom the candidates lack. The first
+    // counter scores the candidates, so it counts φ & φ' on a product; the
+    // second is asked for φ & φ' alone, so it translates it.
+    let names = ["a", "b", "c"];
+    let mut gen = common::Rng(0x0BAD_CAFE);
+    let mut accepting = 0;
+    for _ in 0..20 {
+        let phi = Formula::binary(
+            BinaryOp::Or,
+            common::formula(&mut gen, 4, &names),
+            parse("G d"),
+        )
+        .canonical();
+        let candidates: Vec<Formula> = (0..30)
+            .map(|_| common::formula(&mut gen, 4, &names).canonical())
+            .collect();
+        let not = |f: &Formula| Formula::unary(UnaryOp::Not, f.clone());
+        let and = |f: &Formula| Formula::binary(BinaryOp::And, phi.clone(), f.clone()).canonical();
+        let shared: Vec<Formula> = (candidates.iter())
+            .flat_map(|c| [and(c), and(&not(c))])
+            .collect();
+        let mut products = Counter::new(&phi, Semantics::Finite, LIMITS);
+        products.similarities(&candidates);
+        products.drifts(&candidates);
+        let counts = products.counts();
+        assert!(counts.products > 30, "{counts:?}");
+        assert_eq!(counts.failures, 0, "{counts:?}");
+        let found = products.log_counts(&shared);
+        let expected = Counter::new(&phi, Semantics::Finite, LIMITS).log_counts(&shared);
+        for ((formula, found), expected) in shared.iter().zip(found).zip(expected) {
+            let (found, expected) = (found.unwrap(), expected.unwrap());
+            assert!(
+                found == expected || (found - expected).abs() < 1e-11,
+                "{formula}: {found} against {expected}"
+            );
+            accepting += usize::from(found.is_finite());
+        }
+    }
+    assert!(accepting > 600, "{accepting} conjunctions accept a word");
+}
+
+#[test]
+fn a_conjunction_with_no_product_is_translated() {
+    let test = "a_conjunction_with_no_product_is_translated";
+    if !have(&["ltlf2dfa", "ganak"], test) {
+        return;
+    }
+    // 21 atoms are past the product's truth tables, so φ & φ' is translated
+    // as it was. φ fixes the first letter and φ' frees one atom of it.
+    let all = |n: usize| {
+        let atoms: Vec<String> = (0..n).map(|i| format!("a{i}")).collect();
+        parse(&atoms.join(" & "))
+    };
+    let mut counter = Counter::new(&all(21), Semantics::Finite, LIMITS);
+    let found = counter.similarities(&[all(20)]);
+    let counts = counter.counts();
+    assert_eq!((counts.products, counts.failures), (0, 0), "{counts:?}");
+    let narrow = (0..BOUND as i32).map(|n| 2f64.powi(21 * n)).sum::<f64>();
+    let narrow = narrow.log2();
+    let expected = similarity_from_logs(narrow, narrow + 1.0, narrow);
+    assert!((found[0] - expected).abs() < 1e-12, "{found:?} {expected}");
 }

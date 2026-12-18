@@ -102,11 +102,12 @@ fn run() -> Result<(), String> {
         println!("{log:?}\t{formula}");
     }
     eprintln!(
-        "{path}: {} calls, {} formulas, {} failures, {} skipped, {} execs, count {:.3} s, tools {:.3} s",
+        "{path}: {} calls, {} formulas, {} failures, {} skipped, {} products, {} execs, count {:.3} s, tools {:.3} s",
         calls.len(),
         counted.len(),
         k.failures,
         k.skipped,
+        k.products,
         k.translations,
         time.as_secs_f64(),
         k.tool_time.as_secs_f64()
