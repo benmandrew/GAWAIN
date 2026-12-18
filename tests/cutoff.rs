@@ -95,6 +95,32 @@ fn a_call_is_over_by_the_cutoff() {
     assert!(sh("exit 0").is_ok());
 }
 
+/// The call runs on the Spot fork server where there is one.
+#[test]
+fn a_spot_call_is_cut() {
+    let _turn = turn();
+    if !have(&["ltl2tgba"], "a_spot_call_is_cut") {
+        return;
+    }
+    // A deterministic automaton for this has 2^24 states.
+    let hard = format!("F(a & {}b)\n", "X ".repeat(24));
+    let call = |stdin| {
+        run(
+            Command::new("ltl2tgba").args(["-D", "-F", "-"]),
+            stdin,
+            LIMITS,
+        )
+    };
+    let before = cut_calls();
+    let started = Instant::now();
+    set_cutoff(Some(started + Duration::from_millis(200)));
+    assert!(matches!(call(&hard), Err(RunError::Cut)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(cut_calls(), before + 1);
+    set_cutoff(None);
+    assert!(call("a\n").is_ok_and(|output| output.status.success()));
+}
+
 #[test]
 fn a_cut_verdict_is_not_remembered() {
     let _turn = turn();

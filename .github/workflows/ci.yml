@@ -15,8 +15,8 @@ env:
   CARGO_TERM_COLOR: always
 
 # Every tool comes from flake.nix. The Nix store is cached between runs, so
-# Spot, which the flake builds from source, is compiled only when flake.nix or
-# flake.lock changes. The installer is single-user so that the runner owns
+# Spot, which the flake builds from source, is compiled only when flake.nix,
+# flake.lock, or the fork server in tools/ changes. The installer is single-user so that the runner owns
 # /nix/store; under cachix/install-nix-action's multi-user store the cache
 # restore failed with "Permission denied". bench/data is gitignored, so the
 # RERS and LMCS data tests skip.
@@ -32,7 +32,7 @@ jobs:
             keep-outputs = true
       - uses: nix-community/cache-nix-action@v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'tools/**') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
       - uses: Swatinem/rust-cache@v2
       - run: nix develop -c cargo fmt --check
@@ -52,7 +52,7 @@ jobs:
             keep-outputs = true
       - uses: nix-community/cache-nix-action@v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'tools/**') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
       - uses: Swatinem/rust-cache@v2
       - run: nix develop -c cargo test -- --nocapture

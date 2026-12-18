@@ -28,6 +28,18 @@
           };
           configureFlags = [ "--disable-python" "--disable-static" ];
           enableParallelBuilding = true;
+          # `<tool>-forkserver` beside each tool that GAWAIN calls, which
+          # src/oracle/forkserver.rs uses in place of an exec per call. They
+          # need the tools' object files, so they build here. Linux only, for
+          # memfd, pidfd and the parent-death signal.
+          postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            for tool in ltlfilt ltl2tgba ltlf2dfa; do
+              $CXX -std=c++17 -O2 -Wall -Wextra -Wl,--wrap=main \
+                -I. -Ibuddy/src ${./tools/spot-forkserver.cpp} bin/$tool.o \
+                bin/libcommon.a lib/.libs/libgnu.a \
+                -L$out/lib -lspot -lbddx -lpthread -o $out/bin/$tool-forkserver
+            done
+          '';
         });
 
         # Ganak, the model counter behind the model-counting objective, is

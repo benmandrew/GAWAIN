@@ -7,6 +7,7 @@
 
 pub mod abstraction;
 pub mod explicit;
+mod forkserver;
 pub(crate) mod hoa;
 pub use hoa::Automaton;
 mod implication;
