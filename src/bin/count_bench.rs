@@ -1,24 +1,25 @@
-//! Replays the lasso counts of one search, for "Lasso count time" in
-//! `docs/dev/search.md`.
+//! Replays the counts of one search, for "Lasso count time" and "Parallel
+//! retries" in `docs/dev/search.md`.
 //!
 //! ```text
-//! count_bench [--timeout SECS] DUMP
+//! count_bench [--timeout SECS] [--finite] DUMP
 //! ```
 //!
 //! `DUMP` holds what one search asked its [`Counter`]: an optional `#`
 //! comment line, φ, then each call's candidates one per line, each call
 //! ended by a `---` line (`bench/notes/count-dump.patch` writes it). Each
 //! call is replayed in order on one counter, as the search makes it, so
-//! the cache hits are the same. The counts are asked of
-//! [`Counter::log_counts`], which counts φ, φ' and `φ & φ'` over the same
-//! universe as [`Counter::similarities`] does, since every candidate's
-//! atoms are φ's.
+//! the cache hits are the same. `--finite` counts finite words under LTLf,
+//! where the default counts lassos.
 //!
 //! Stdout gets one line per formula counted, `log2<TAB>formula`, with the
 //! log2 count printed exactly (`None` for a failed count), so two builds can
-//! be diffed. Stderr gets one summary line: the calls, the formulas, the
-//! failures, the wall time of the counts and the part spent in `ltl2tgba`.
-//! `--timeout` bounds each `ltl2tgba` exec (default 2 s, as in the search).
+//! be diffed. The formulas are φ, φ' and `φ & φ'` for each candidate, read
+//! from [`Counter::log_counts`] after the replay, which counts any that
+//! [`Counter::similarities`] skipped. Stderr gets one summary line for the
+//! replay alone: the calls, the formulas, the failures, the execs, the wall
+//! time of the counts and the part spent waiting on the tools. `--timeout`
+//! bounds each translation exec (default 2 s, as in the search).
 
 use std::collections::HashSet;
 use std::process::ExitCode;
@@ -29,7 +30,7 @@ use gawain::ltl::{BinaryOp, Formula};
 use gawain::oracle::process::Limits;
 use gawain::oracle::Semantics;
 
-const USAGE: &str = "usage: count_bench [--timeout SECS] DUMP";
+const USAGE: &str = "usage: count_bench [--timeout SECS] [--finite] DUMP";
 
 fn main() -> ExitCode {
     match run() {
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let mut timeout = 2;
+    let mut semantics = Semantics::Infinite;
     let mut path = None;
     let mut given = std::env::args().skip(1);
     while let Some(arg) = given.next() {
@@ -51,6 +53,7 @@ fn run() -> Result<(), String> {
                 let value = given.next().ok_or("--timeout needs a value")?;
                 timeout = value.parse().map_err(|e| format!("--timeout: {e}"))?;
             }
+            "--finite" => semantics = Semantics::Finite,
             _ if path.is_none() => path = Some(arg),
             _ => return Err(format!("unexpected argument {arg}")),
         }
@@ -76,40 +79,35 @@ fn run() -> Result<(), String> {
         timeout: Duration::from_secs(timeout),
         memory_bytes: 4 << 30,
     };
-    let mut counter = Counter::new(&phi, Semantics::Infinite, limits);
+    let mut counter = Counter::new(&phi, semantics, limits);
     let mut counted: Vec<Formula> = Vec::new();
     let mut seen = HashSet::new();
     let mut time = Duration::ZERO;
     for call in &calls {
-        // φ, φ' and φ & φ' for each candidate, in the order the search
-        // asks for them.
-        let mut formulas = Vec::new();
         for candidate in call.iter().map(Formula::canonical) {
-            if candidate == phi {
-                continue;
-            }
             let shared = Formula::binary(BinaryOp::And, phi.clone(), candidate.clone()).canonical();
-            formulas.extend([phi.clone(), candidate, shared]);
-        }
-        for formula in &formulas {
-            if seen.insert(formula.clone()) {
-                counted.push(formula.clone());
+            for formula in [phi.clone(), candidate, shared] {
+                if seen.insert(formula.clone()) {
+                    counted.push(formula);
+                }
             }
         }
         let start = Instant::now();
-        counter.log_counts(&formulas);
+        counter.similarities(call);
         time += start.elapsed();
     }
+    let k = counter.counts();
     let logs = counter.log_counts(&counted);
     for (formula, log) in counted.iter().zip(logs) {
         println!("{log:?}\t{formula}");
     }
-    let k = counter.counts();
     eprintln!(
-        "{path}: {} calls, {} formulas, {} failures, count {:.3} s, ltl2tgba {:.3} s",
+        "{path}: {} calls, {} formulas, {} failures, {} skipped, {} execs, count {:.3} s, tools {:.3} s",
         calls.len(),
         counted.len(),
         k.failures,
+        k.skipped,
+        k.translations,
         time.as_secs_f64(),
         k.tool_time.as_secs_f64()
     );

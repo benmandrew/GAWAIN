@@ -509,3 +509,30 @@ fn finite_counts_match_closed_forms_and_differ_from_lasso_counts() {
     assert_eq!(infinite[0], infinite[1]);
     assert_eq!(infinite[2], Some(f64::NEG_INFINITY));
 }
+
+#[test]
+fn a_failed_batch_is_retried_and_a_failed_operand_spares_its_conjunction() {
+    let test = "a_failed_batch_is_retried_and_a_failed_operand_spares_its_conjunction";
+    if !have(&["ltlf2dfa"], test) {
+        return;
+    }
+    // The automaton of F (a & X^30 b) tracks which of the last 30 letters
+    // held a, so it has 2^30 states and no limit here lets it finish.
+    let hard = format!("F (a & {}b)", "X ".repeat(30));
+    let candidates = [parse("a"), parse(&hard), parse("F a"), parse("a | b")];
+    let phi = parse("G a & F b");
+    let limits = Limits {
+        timeout: Duration::from_secs(2),
+        memory_bytes: 1 << 30,
+    };
+    let mut counter = Counter::new(&phi, Semantics::Finite, limits);
+    let found = counter.similarities(&candidates);
+    assert_eq!(found[1], 0.0);
+    // The hard candidate fails alone, and its conjunction is not tried.
+    let counts = counter.counts();
+    assert_eq!((counts.failures, counts.skipped), (1, 1), "{counts:?}");
+    let easy = [parse("a"), parse("F a"), parse("a | b")];
+    let expected = Counter::new(&phi, Semantics::Finite, limits).similarities(&easy);
+    assert_eq!([found[0], found[2], found[3]], expected[..]);
+    assert!(expected.iter().all(|&s| s > 0.0), "{expected:?}");
+}

@@ -174,7 +174,7 @@ Two other monotone counts were built and measured, and both were rejected.
 
 Each new candidate costs two automata, one for φ' and one for `φ & φ'`. φ's own count is computed once per universe. All three caches key on `canonical()` and never rename atoms. The similarity is relative to the fixed φ, and φ's atoms name model variables. The caches hold the log count per (formula, universe), the similarity per candidate, and the Ganak count per label. Within one count, each row and each monoid element is interned once, with its successor under each letter, and each element with its accepting states (see "Interned rows"). A failed translation is cached as a failure, as PEREDUR caches an `ltl2tgba` timeout.
 
-Every formula of one generation goes to `ltl2tgba` (`ltlf2dfa` under LTLf) on one stdin, one formula per line, and the HOA documents come back in order. If the batch fails, each formula is retried in its own exec, so one formula that blows up costs only itself. `score` also runs the counts on a second thread while the oracle checks the same candidates, since the two are independent. The counter reports `time` (wall time in the counter), `tool_time` (the part spent in `ltl2tgba` and Ganak) and `wait` (the part the search waited for after the oracle had finished).
+Every formula of one generation goes to `ltl2tgba` (`ltlf2dfa` under LTLf) on one stdin, one formula per line, and the HOA documents come back in order. If a batch fails, each formula is retried in its own exec, four at a time, and the later calls of that run translate that way from the start, so one formula that blows up costs only itself (see "Parallel retries"). `score` also runs the counts on a second thread while the oracle checks the same candidates, since the two are independent. The counter reports `time` (wall time in the counter), `tool_time` (the part spent in `ltl2tgba` and Ganak) and `wait` (the part the search waited for after the oracle had finished).
 
 Both optimisations were measured with PEREDUR's path count, on av3 (Spot 2.15.1 built from source, release build, five interleaved repetitions with other jobs at a load of 5 to 8, `bench/model_counting_batching.sh`). The slow arm, built by `bench/model_counting_seq.py`, runs one exec per formula and counts after the oracle. Both arms report identical repairs. The table gives medians, and every run is in `bench/results/model-counting-ab.csv`.
 
@@ -210,6 +210,25 @@ The lasso count costs more. Its monoid grows with the automaton: over the 2,015 
 | abp4 `p2false`, seed 1 | lassos | 36.74 s | 32.99 s | 3.75 s | 26.77 s | 43.32 s |
 
 As first built, on abp4 the lasso count took 8.2× the prefix count's time and the search waited 26.8 s for it, so the run took 2.5× the wall time; "Interned rows" below cuts that wait to 2.3 s. On `ack.smv` it costs nothing measurable. The cost stays under the 10× limit set for keeping the exact count over the sampled one, and the sample is slower at a useful size (see "Monotonicity"). Unoptimised, the count is about 20× slower again, and the abp4 test in `tests/search.rs` took 570 s, so `Cargo.toml` builds the dev profile at `opt-level = 2`. That test then took 36 s.
+
+### Parallel retries
+
+One formula that runs out at the 2 s limit fails its whole batch, and every formula of the generation is then translated in an exec of its own. `translate::each` runs those execs four at a time, as `implications_each` does for Spot's implication checks. The candidates of one search are alike, so after the first failed batch the counter stops batching for the rest of the run: each later batch would probably spend 2 s and fail too. A batch of one formula is not retried, since the retry would be the same exec, and it does not stop the batching.
+
+`Counter::similarities` counts φ and φ' before `φ & φ'`, and it skips the conjunction when either has failed, since the candidate scores 0 whatever the conjunction counts. A skipped conjunction gets no cache entry and is reported under `skipped`; `failures` counts only formulas that were tried. The axes score closeness without the count of ¬φ', so they still try every conjunction.
+
+Six LTLf searches' candidates were replayed by `count_bench --finite`, once per build, the two builds of each dump one after the other, on the local machine with other jobs at a load of 5 to 10.
+
+| Dump | Atoms | Formulas | Count time before | Count time after | Failures before | Failures after | Skipped |
+|---|---|---|---|---|---|---|---|
+| 1 | 5 | 110 | 67.2 s | 27.8 s | 12 | 14 | 0 |
+| 2 | 12 | 1446 | 53.0 s | 36.9 s | 5 | 3 | 2 |
+| 3 | 12 | 323 | 51.1 s | 17.1 s | 11 | 4 | 4 |
+| 4 | 17 | 232 | 53.1 s | 19.2 s | 16 | 8 | 8 |
+| 5 | 16 | 237 | 53.5 s | 21.2 s | 10 | 7 | 3 |
+| 6 | 13 | 511 | 53.7 s | 20.6 s | 12 | 6 | 6 |
+
+Every formula that both builds counted has an identical log count. The limit is wall time, so a formula that needs close to 2 s can pass in one run and fail in the next, and four execs at once add to the load. In this replay 2 formulas of dump 1 failed only in the new build, and 3 of dump 3 only in the old one.
 
 ### Interned rows
 
