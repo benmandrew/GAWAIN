@@ -708,9 +708,19 @@ fn count(line: &str, name: &str) -> usize {
     digits.parse().expect("a count")
 }
 
+/// The text of the `n`th `repairs` array in a `search_bench` JSON line. A
+/// climbed run writes its pre-climb one first.
+fn repairs_text(line: &str, n: usize) -> &str {
+    let rest = line.split("\"repairs\":[").nth(n + 1);
+    let rest = rest.unwrap_or_else(|| panic!("no repairs {n}: {line}"));
+    &rest[..rest.find(']').expect("the array ends")]
+}
+
 /// The repair formulas in a `search_bench` JSON line.
 fn bench_repairs(line: &str) -> Vec<Formula> {
-    line.split("{\"formula\":\"")
+    let last = line.matches("\"repairs\":[").count() - 1;
+    repairs_text(line, last)
+        .split("{\"formula\":\"")
         .skip(1)
         .map(|rest| parse(rest.split('"').next().unwrap()))
         .collect()
@@ -1019,4 +1029,50 @@ fn search_bench_runs_the_mutate_first_arm() {
     let found = bench_repairs(&arm);
     assert!(!found.is_empty(), "no repair: {arm}");
     confirm(&model, ATOMS, &found);
+}
+
+#[test]
+fn a_climbed_run_records_the_run_without_the_climb() {
+    let test = "a_climbed_run_records_the_run_without_the_climb";
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
+        return;
+    }
+    let model = write_model("ack-pre-climb.smv", MODEL);
+    let mut steps = 0;
+    for search in ["ga", "random"] {
+        for seed in ["1", "2", "3"] {
+            let run = |climb: &str| {
+                let output = Command::new(env!("CARGO_BIN_EXE_search_bench"))
+                    .args(["--backend", "nuxmv", "--model"])
+                    .arg(&model)
+                    .args(["--atoms", ATOMS, "--ltl", PHI, "--seed", seed])
+                    .args(["--generations", "10", "--population", "20"])
+                    .args(["--status", "binary", "--search", search, "--climb", climb])
+                    .output()
+                    .expect("run search_bench");
+                assert!(output.status.success(), "{output:?}");
+                String::from_utf8(output.stdout).unwrap()
+            };
+            let (plain, climbed) = (run("off"), run("on"));
+            assert!(plain.contains("\"pre_climb\":null"), "{plain}");
+            assert!(
+                climbed.contains("\"pre_climb\":{\"repairs\":["),
+                "{climbed}"
+            );
+            // Every field of every repair, in the same order.
+            assert!(!repairs_text(&plain, 0).is_empty(), "{plain}");
+            assert_eq!(repairs_text(&climbed, 0), repairs_text(&plain, 0));
+            steps += count(&climbed, "climb_steps");
+            // φ's generation and the ten bred, with a first holder in them.
+            for line in [&plain, &climbed] {
+                let times = line.split("\"generation_times\":[").nth(1).unwrap();
+                assert_eq!(times.split(']').next().unwrap().split(',').count(), 11);
+                assert!((1..=10).contains(&count(line, "first_holder_generation")));
+            }
+        }
+    }
+    assert!(
+        steps > 0,
+        "no run climbed, so the records were not told apart"
+    );
 }

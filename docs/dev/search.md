@@ -793,6 +793,16 @@ The repairs and the climb steps were identical on every run in the table. On `Do
 
 The maximal sets were also compared with the all-pairs result on the pooled stored repairs of 46 instances, up to 40 formulas each, 31 under LTL and 15 under LTLf. They were identical on 45, and on the other, a `DoubleCounter` set, Spot did not decide every pair within 60 s. `src/search/refuter.rs` repeats the test on random formula sets.
 
+## The run record
+
+`search_bench` prints one JSON line per run. The fields below let one run answer questions that used to need a second one.
+
+**Without the climb.** A run with `--climb on` writes `pre_climb`, what the gate gives for the same population without the climb: `repairs` with every field, `gate_errors`, `pruning_pairs`, `pruning_refuted`, and `gate_wall`, the time the gate had taken by then. It is `null` on other runs. The gate finishes this record before the climb starts, by the same calls in the same order as `search::gate`, so it equals the output of a `--climb off` run at the same seed. The climb-free wall time is about `wall` − (`gate_wall` − `pre_climb.gate_wall`). The oracle counters still cover the whole run, climb included.
+
+The check and the cost were taken on 28 instance-seed pairs (11 model and 5 trace instances, seeds 1 and 2 where both finished, arms `tuned-climb` and `tuned`, 3 runs at once on a shared machine, against a build of the commit before). `pre_climb.repairs` equalled the `tuned` run's repairs on all 28, and the climb had changed the output on 22 of them. The climbed and the unclimbed repairs were the same as before the change on all 28. The record added 2,645 vacuity queries to 49,499 (5%), which the memo and the stored lassos mostly answered, and the total CPU time was 614 s against 610 s. These runs came before the gate tried words first ("Words before Spot" above). With that change, 13 more pairs (9 model and 4 trace instances, seed 1, ordered rules) gave the same result: `pre_climb` had the repairs, errors, and pair counts of the climb-off run on all 13, and the climbed repairs were those of the commit before on all 13. The record there added 2,586 queries to 23,464 (11%), since the climb now asks the oracle less, and CPU time was 166 s against 165 s. The test is `a_climbed_run_records_the_run_without_the_climb`.
+
+**Anytime curves.** `generation_times` and `generation_holders` hold one entry per generation, φ's own score being generation 0: the time, on the clock of `wall`, at which that generation's candidates had been scored and the valid ones dropped, and the distinct holders seen by then. `first_holder_generation` and `first_holder_time` give the first generation with a holder, and are `null` when a run found none, which is a censored time and never 0. A holder is a candidate that M satisfies and that Spot does not prove valid modulo the invariant, so it is non-trivial. The gate asks later whether a holder implies ¬φ, so a first holder can still be missing from the repairs.
+
 ## Left out of PEREDUR
 
 | PEREDUR piece | Why it is not here |

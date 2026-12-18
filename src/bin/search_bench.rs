@@ -79,7 +79,12 @@
 //! weakening, and its `kept` and `share` ([`Counter::drifts`]; `null`
 //! where a count failed), the pairs the gate's maximality step asked, the
 //! search that ran, its objectives and archive flag, the candidates it bred
-//! and scored, the distinct holders it saw (`archive_size`), and the counters of the oracle, the counter and the
+//! and scored, the distinct holders it saw (`archive_size`), their number
+//! and the time on the clock of `wall` at the end of each generation
+//! (`generation_holders`, `generation_times`, φ's score being generation 0),
+//! the first generation with one and its time (`null` with none), under
+//! `--climb on` what the gate gives without the climb (`pre_climb`: its
+//! repairs, errors, pairs, and wall time, `null` otherwise), and the counters of the oracle, the counter and the
 //! grader. It is read by `bench/graded_stats.py`.
 
 use std::fmt::Write as _;
@@ -103,8 +108,8 @@ use gawain::oracle::traces::TraceSet;
 use gawain::oracle::{implications_each, Backend, Lasso, Oracle, Semantics, Verdict, Words};
 use gawain::rers::Model;
 use gawain::search::{
-    gate, gate_climbed, invariant, random_search, search, ClimbCounts, Params, Rng, RuleSet,
-    Status, Steering,
+    gate, gate_climbed, invariant, random_search, search, ClimbCounts, Params, Repair, Rng,
+    RuleSet, Status, Steering,
 };
 
 const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--archive-parents R] [--semantic-dedup off|on] [--mutate-first off|on] [--abstraction on|off] [--log-queries PATH]";
@@ -511,7 +516,7 @@ fn search_on<B: Backend>(
             Err(reason) => field(&mut out, "initial_error", &json(&reason)),
         }
     }
-    let mut repairs = String::from("[");
+    let mut repairs = String::from("[]");
     let mut grading = Default::default();
     let mut search_wall = 0.0;
     let mut gate_wall = 0.0;
@@ -549,6 +554,34 @@ fn search_on<B: Backend>(
         field(&mut out, "bred", &budget.bred.to_string());
         field(&mut out, "scored", &budget.scored.to_string());
         field(&mut out, "archive_size", &budget.archive.to_string());
+        let times: Vec<String> = (budget.progress.iter())
+            .map(|p| format!("{:.3}", (p.time - start).as_secs_f64()))
+            .collect();
+        let holders: Vec<String> = (budget.progress.iter())
+            .map(|p| p.holders.to_string())
+            .collect();
+        field(
+            &mut out,
+            "generation_times",
+            &format!("[{}]", times.join(",")),
+        );
+        field(
+            &mut out,
+            "generation_holders",
+            &format!("[{}]", holders.join(",")),
+        );
+        let first = budget.progress.iter().position(|p| p.holders > 0);
+        let or_null = |x: Option<String>| x.unwrap_or("null".to_string());
+        field(
+            &mut out,
+            "first_holder_generation",
+            &or_null(first.map(|g| g.to_string())),
+        );
+        field(
+            &mut out,
+            "first_holder_time",
+            &or_null(first.map(|g| times[g].clone())),
+        );
         field(&mut out, "demoted", &budget.demotion.demoted.to_string());
         field(
             &mut out,
@@ -614,41 +647,9 @@ fn search_on<B: Backend>(
             "climb_site_skipped",
             &climbed.site_skipped.to_string(),
         );
-        // Whether I ∧ Init implies each repair, in one batch.
-        let flags: Vec<Option<bool>> = match &trivial_at_start {
-            Some(both) => {
-                let pairs: Vec<(&Formula, &Formula)> =
-                    outcome.repairs.iter().map(|r| (both, &r.formula)).collect();
-                let (proved, _) = implications_each(&pairs, oracle.semantics(), GATE_LIMITS);
-                proved.into_iter().map(Some).collect()
-            }
-            None => vec![None; outcome.repairs.len()],
-        };
-        let number = |x: Option<f64>| x.map_or("null".to_string(), |x| format!("{x:.6e}"));
-        for (i, (repair, flag)) in outcome.repairs.iter().zip(flags).enumerate() {
-            let drift = repair.drift;
-            if i > 0 {
-                repairs.push(',');
-            }
-            let _ = write!(
-                repairs,
-                "{{\"formula\":{},\"simplified\":{},\"similarity\":{:.6},\"semantic\":{:.6},\"vacuous\":{},\"weakening\":{},\"kept\":{},\"share\":{}",
-                json(&repair.formula.to_string()),
-                json(&repair.simplified),
-                repair.similarity,
-                repair.semantic,
-                repair.vacuity.subformulae.len(),
-                repair.weakening,
-                number(drift.map(|d| d.kept)),
-                number(drift.map(|d| d.share)),
-            );
-            if let Some(flag) = flag {
-                let _ = write!(repairs, ",\"initial_trivial\":{flag}");
-            }
-            repairs.push('}');
-        }
-        let errors: Vec<String> = outcome.errors.iter().map(|e| json(e)).collect();
-        field(&mut out, "gate_errors", &format!("[{}]", errors.join(",")));
+        let semantics = oracle.semantics();
+        repairs = repairs_json(&outcome.repairs, &trivial_at_start, semantics);
+        field(&mut out, "gate_errors", &errors_json(&outcome.errors));
         field(
             &mut out,
             "pruning_pairs",
@@ -659,8 +660,19 @@ fn search_on<B: Backend>(
             "pruning_refuted",
             &outcome.pruning_refuted.to_string(),
         );
+        let before = match &outcome.before_climb {
+            Some((before, time)) => format!(
+                "{{\"repairs\":{},\"gate_errors\":{},\"pruning_pairs\":{},\"pruning_refuted\":{},\"gate_wall\":{:.3}}}",
+                repairs_json(&before.repairs, &trivial_at_start, semantics),
+                errors_json(&before.errors),
+                before.pruning_pairs,
+                before.pruning_refuted,
+                time.as_secs_f64(),
+            ),
+            None => "null".to_string(),
+        };
+        field(&mut out, "pre_climb", &before);
     }
-    repairs.push(']');
     field(&mut out, "repairs", &repairs);
     let c = oracle.counters();
     for (name, value) in [
@@ -702,6 +714,56 @@ fn search_on<B: Backend>(
     out.push('}');
     println!("{out}");
     Ok(())
+}
+
+/// `repairs` as a JSON array, each marked with whether `trivial_at_start`,
+/// I ∧ Init, implies it when that was found, in one batch.
+fn repairs_json(
+    repairs: &[Repair],
+    trivial_at_start: &Option<Formula>,
+    semantics: Semantics,
+) -> String {
+    let flags: Vec<Option<bool>> = match trivial_at_start {
+        Some(both) => {
+            let pairs: Vec<(&Formula, &Formula)> =
+                repairs.iter().map(|r| (both, &r.formula)).collect();
+            let (proved, _) = implications_each(&pairs, semantics, GATE_LIMITS);
+            proved.into_iter().map(Some).collect()
+        }
+        None => vec![None; repairs.len()],
+    };
+    let number = |x: Option<f64>| x.map_or("null".to_string(), |x| format!("{x:.6e}"));
+    let mut out = String::from("[");
+    for (i, (repair, flag)) in repairs.iter().zip(flags).enumerate() {
+        let drift = repair.drift;
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"formula\":{},\"simplified\":{},\"similarity\":{:.6},\"semantic\":{:.6},\"vacuous\":{},\"weakening\":{},\"kept\":{},\"share\":{}",
+            json(&repair.formula.to_string()),
+            json(&repair.simplified),
+            repair.similarity,
+            repair.semantic,
+            repair.vacuity.subformulae.len(),
+            repair.weakening,
+            number(drift.map(|d| d.kept)),
+            number(drift.map(|d| d.share)),
+        );
+        if let Some(flag) = flag {
+            let _ = write!(out, ",\"initial_trivial\":{flag}");
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+/// `errors` as a JSON array of strings.
+fn errors_json(errors: &[String]) -> String {
+    let errors: Vec<String> = errors.iter().map(|e| json(e)).collect();
+    format!("[{}]", errors.join(","))
 }
 
 /// A back end that writes each formula it is asked to `log`, one per line,

@@ -272,7 +272,7 @@ fn score<B: Backend>(
 }
 
 /// What a search spent, in candidates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Budget {
     /// Candidates bred, φ included: 1 + G × P for either search.
     pub bred: usize,
@@ -285,6 +285,30 @@ pub struct Budget {
     /// [`Params::archive`] pools it or not, and the holders in
     /// [`random_search`]'s archive.
     pub archive: usize,
+    /// One entry per generation, φ's own score being generation 0.
+    pub progress: Vec<Progress>,
+}
+
+/// How far a search had come once a generation's candidates were scored and
+/// the valid ones dropped, before selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    /// When that was.
+    pub time: Instant,
+    /// The distinct holders seen so far, counted as [`Budget::archive`]
+    /// is. A holder is a repair unless the gate finds that it implies ¬φ.
+    pub holders: usize,
+}
+
+impl Budget {
+    /// Ends a generation after which `holders` distinct holders are known.
+    fn end_generation(&mut self, holders: usize) {
+        self.archive = holders;
+        self.progress.push(Progress {
+            time: Instant::now(),
+            holders,
+        });
+    }
 }
 
 /// The distinct holders a [`search`] has seen, up to
@@ -359,6 +383,7 @@ pub fn search<B: Backend>(
             scored: 1,
             ..Budget::default()
         };
+        budget.end_generation(archive.members.len());
         regrade(&mut population, oracle);
         population = select_with(
             population,
@@ -383,6 +408,7 @@ pub fn search<B: Backend>(
             let scored = score(offspring, phi, oracle, counting);
             let kept = drop_valid(scored, invariant, oracle.semantics(), spot_limits);
             archive.record(&kept);
+            budget.end_generation(archive.members.len());
             population.extend(kept);
             regrade(&mut population, oracle);
             population = select_with(
@@ -398,7 +424,6 @@ pub fn search<B: Backend>(
     if let Some(demoter) = demoter {
         budget.demotion = demoter.counts();
     }
-    budget.archive = archive.members.len();
     let population = if params.archive {
         pool_archive(
             population,
@@ -432,7 +457,7 @@ pub fn random_search<B: Backend>(
     assert!(params.population >= 1, "the population needs a member");
     let atoms: Vec<Arc<str>> = phi.atoms().into_iter().collect();
     let mut grader = Grader::new(phi);
-    let (mut archive, mut budget) = Counting::run(counter, |counting| {
+    let (mut archive, budget) = Counting::run(counter, |counting| {
         let mut archive = score(vec![phi.clone()], phi, oracle, counting);
         // `seen` keeps a key per archive member for the run; the memo lets
         // a child's key share the canonical subtrees of its parents'.
@@ -446,6 +471,8 @@ pub fn random_search<B: Backend>(
             scored: 1,
             ..Budget::default()
         };
+        let mut holders = archive.iter().filter(|s| s.holds()).count();
+        budget.end_generation(holders);
         for _ in 0..params.generations {
             let drawn = draw_parents(archive.len(), params.population, rng);
             let parents: Vec<&Scored> = drawn.into_iter().map(|i| &archive[i]).collect();
@@ -456,12 +483,13 @@ pub fn random_search<B: Backend>(
             let kept = drop_valid(scored, invariant, oracle.semantics(), spot_limits);
             archive.extend(
                 kept.into_iter()
-                    .filter(|s| seen.insert(s.formula.canonical_shared(&mut memo))),
+                    .filter(|s| seen.insert(s.formula.canonical_shared(&mut memo)))
+                    .inspect(|s| holders += usize::from(s.holds())),
             );
+            budget.end_generation(holders);
         }
         (archive, budget)
     });
-    budget.archive = archive.iter().filter(|s| s.holds()).count();
     if params.status.graded() {
         grader.rescore(&mut archive, oracle.lassos());
     }
@@ -815,6 +843,9 @@ pub struct Gate {
     pub pruning_pairs: usize,
     /// The pairs of that step that a word refuted, with no Spot.
     pub pruning_refuted: usize,
+    /// From [`gate_climbed`], what [`gate`] gives for the same population,
+    /// recorded just before the climb, with the time the gate had taken.
+    pub before_climb: Option<(Box<Gate>, Duration)>,
 }
 
 /// The cost of the gate's vacuity flags.
@@ -1021,6 +1052,13 @@ const CLIMB_BATCH: usize = 8;
 /// repairs, and the gate's maximality step runs again over both, before
 /// the vacuity flags and the simplified forms.
 ///
+/// The repairs as they stood before the climb are kept in
+/// [`Gate::before_climb`], finished by the same calls in the same order as
+/// in [`gate`], so one run gives the result with the climb and without it.
+/// The record costs one batch of simplifications and the vacuity witnesses
+/// of the repairs that the climb then hides; the oracle remembers the
+/// verdicts for the others.
+///
 /// Most pairs are decided without Spot, with the same result. Since every
 /// step keeps φ ∧ c ≡ φ ∧ r, φ ∧ r is fixed along one climb. A candidate
 /// that fails on a word of φ ∧ r is no step, so it meets neither `oracle`
@@ -1069,6 +1107,7 @@ fn gate_climbed_with<B: Backend>(
     pruning: Limits,
     witnesses: bool,
 ) -> (Gate, ClimbCounts) {
+    let started = Instant::now();
     let mut gate = Gate::default();
     let semantics = oracle.semantics();
     // Every atom a candidate can hold: φ's, which the literals add, and
@@ -1085,6 +1124,15 @@ fn gate_climbed_with<B: Backend>(
         &mut refuter,
         &mut gate,
     );
+    let mut before = Gate {
+        repairs: repairs.clone(),
+        errors: gate.errors.clone(),
+        pruning_pairs: gate.pruning_pairs,
+        pruning_refuted: gate.pruning_refuted,
+        ..Gate::default()
+    };
+    finish(&mut before, oracle, limits);
+    gate.before_climb = Some((Box::new(before), started.elapsed()));
     let literals: Vec<Formula> = phi
         .atoms()
         .into_iter()
@@ -2113,8 +2161,18 @@ mod tests {
         };
         let (plain, _, plain_budget) = run(false, Objectives::Semantic);
         let (pooled, _, budget) = run(true, Objectives::Semantic);
-        // The archive breeds nothing, so the run is the same one.
-        assert_eq!(budget, plain_budget);
+        // The archive breeds nothing, so the run is the same one but for
+        // its clock readings.
+        let holders = |b: &Budget| -> Vec<usize> { b.progress.iter().map(|p| p.holders).collect() };
+        assert_eq!(holders(&budget), holders(&plain_budget));
+        assert_eq!(budget.progress.len(), 1 + 4);
+        assert_eq!(budget.progress[4].holders, budget.archive);
+        assert!(budget.progress.is_sorted_by_key(|p| p.time));
+        let untimed = |b: &Budget| Budget {
+            progress: Vec::new(),
+            ..b.clone()
+        };
+        assert_eq!(untimed(&budget), untimed(&plain_budget));
         assert_eq!(budget.bred, 1 + 4 * 6);
         assert!(budget.archive >= 1, "{budget:?}");
         assert_eq!(pooled.len(), 6);
