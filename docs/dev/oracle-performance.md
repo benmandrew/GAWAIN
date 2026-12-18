@@ -158,6 +158,18 @@ These figures are per call, and a SPIN search on problem105 grew to 5.4 GB in 71
 3. Pass the tool's own limit too: `pan` takes `-DMEMLIM=<MB>` at compile time and stops cleanly, and nuXmv takes a time limit. A clean stop gives a better message than a kill.
 4. Start each child in its own process group (`setsid`), kill the group on timeout, and keep PEREDUR's `PR_SET_PDEATHSIG`, since `pan` and `gcc` spawn their own children. `PR_SET_PDEATHSIG` is Linux-only, so on macOS a child can outlive GAWAIN if GAWAIN dies before it kills the group.
 
+**Waiting for a tool.** `process::run` used to poll for a tool's exit after pauses of 1, 2, 4, 8, and 16 ms, then every 20 ms, so it found a 9 ms `ltlfilt` at about 15 ms. On Linux it now sleeps on a pidfd until the tool exits. Wall times in seconds, median of five interleaved runs per side at seed 1 on the shared development box, with every tool run as an exec:
+
+| Instance | Poll | Pidfd | Poll, climb | Pidfd, climb |
+|---|---|---|---|---|
+| RERS 2016 102 p2 | 2.82 | 1.67 | 5.53 | 3.22 |
+| RERS 2016 103 p9 | 6.45 | 4.42 | 12.34 | 8.02 |
+| BEEM peterson.3-4 | 7.38 | 5.40 | 8.21 | 5.59 |
+| flie equal_0039 | 1.77 | 1.06 | 1.76 | 1.26 |
+| ltlf-learning universality3_100_64_42 | 1.08 | 0.75 | 1.25 | 0.83 |
+
+The repairs and counters were the same in every run of an instance and arm.
+
 A timed-out or killed query has no verdict. The oracle must not cache it as false, and must not let the GA treat it as true.
 
 ### Spot fork server
