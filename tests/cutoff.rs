@@ -1,6 +1,6 @@
 //! End-to-end tests of [`set_cutoff`], the time by which a run's tool calls
-//! are over: on one call, on the oracle's memo, on the search, and on the
-//! output gate with its climb.
+//! are over: on one call, on the oracle's memo, on the counter's cache, on
+//! the search, and on the output gate with its climb.
 //!
 //! The cutoff belongs to the process, so every test here holds [`TURN`].
 //! The tests of the search and the gate skip, with a reason on stderr, when
@@ -129,6 +129,30 @@ fn a_cut_verdict_is_not_remembered() {
     assert!(matches!(oracle.check(&phi), Verdict::Unknown(_)));
     set_cutoff(None);
     assert!(matches!(oracle.check(&phi), Verdict::Holds));
+}
+
+#[test]
+fn a_cut_count_is_not_remembered() {
+    let _turn = turn();
+    if !have(&["ltlf2dfa", "ltl2tgba"], "a_cut_count_is_not_remembered") {
+        return;
+    }
+    let phi = parse("G (a -> X b)");
+    let candidates = [parse("G (a -> F b)"), parse("F (a & b)")];
+    for semantics in [Semantics::Finite, Semantics::Infinite] {
+        let fresh = Counter::new(&phi, semantics, LIMITS).similarities(&candidates);
+        assert!(fresh.iter().all(|&s| s > 0.0), "{fresh:?}");
+        let mut counter = Counter::new(&phi, semantics, LIMITS);
+        set_cutoff(Some(Instant::now()));
+        assert_eq!(counter.similarities(&candidates), [0.0, 0.0]);
+        assert_eq!(counter.drifts(&candidates), [None, None]);
+        assert_eq!(counter.counts().failures, 0);
+        set_cutoff(None);
+        let before = counter.counts().translations;
+        assert_eq!(counter.similarities(&candidates), fresh);
+        // One batch, so the cut one does not read as a failed batch.
+        assert_eq!(counter.counts().translations - before, 1);
+    }
 }
 
 #[test]

@@ -37,17 +37,20 @@
 //! Labels mentioning at most [`EXHAUSTIVE_ATOMS`] atoms are split into
 //! letters by truth table in process, as in PEREDUR. A single label or
 //! letter mentioning at most [`LABEL_TABLE_ATOMS`] atoms is counted by
-//! truth table too, and a wider one by Ganak (submodule `ganak`). Counts are kept as base-2 logarithms, so no bound overflows.
+//! truth table too, and a wider one by Ganak (submodule `ganak`). Counts
+//! are kept as base-2 logarithms, so no bound overflows.
 //! [`Objectives::Axes`] replaces the similarity with two objectives,
 //! strength and closeness, from the same cache ([`Counter::objectives`]).
 //! All the translations of one [`Counter::similarities`] call go through
-//! one exec. See "Model-counting similarity" in
-//! `docs/dev/search.md`.
+//! one exec. Under LTLf a conjunction is not translated: it is counted on
+//! the product of its operands' automata (submodule `product`). See
+//! "Model-counting similarity" in `docs/dev/search.md`.
 
 mod ganak;
+mod product;
 mod translate;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -55,8 +58,9 @@ use std::time::{Duration, Instant};
 
 use crate::ltl::{BinaryOp, CanonicalMemo, Formula, UnaryOp};
 use crate::oracle::hoa::{Guard, Marks, Raw};
-use crate::oracle::process::Limits;
+use crate::oracle::process::{past_cutoff, Limits};
 use crate::oracle::Semantics;
+use product::Operand;
 
 /// The trace length, PEREDUR's `default_model_counting_bound`.
 pub const BOUND: usize = 20;
@@ -144,9 +148,10 @@ impl Budget {
 struct Need {
     formula: Formula,
     universe: usize,
-    /// For a conjunction, its two operands, when the count is of no use
-    /// once either of theirs has failed.
+    /// For a conjunction, its two operands.
     operands: Option<[Formula; 2]>,
+    /// Whether the count is of no use once an operand's has failed.
+    skippable: bool,
 }
 
 /// What a [`Counter`] has spent.
@@ -160,6 +165,9 @@ pub struct Counts {
     pub translations: u64,
     /// Formulas translated.
     pub formulas: u64,
+    /// Conjunctions counted on the product of their operands' automata,
+    /// with no translation.
+    pub products: u64,
     /// Ganak execs.
     pub ganak_calls: u64,
     /// Formulas tried that gave no count (a timeout, a tool error or a
@@ -196,6 +204,9 @@ pub struct Counter {
     /// log2 counts by canonical formula and universe size; `None` when the
     /// formula could not be counted.
     logs: HashMap<(Formula, usize), Option<f64>>,
+    /// The automata of φ and ¬φ, the operands that every call shares;
+    /// `None` when the translation failed.
+    automata: HashMap<Formula, Option<Raw>>,
     /// Similarities by canonical candidate.
     similarities: HashMap<Formula, f64>,
     /// Ganak counts by label, over the label's own variables.
@@ -220,6 +231,7 @@ impl Counter {
             batch_failed: false,
             canonical,
             logs: HashMap::new(),
+            automata: HashMap::new(),
             similarities: HashMap::new(),
             ganak: HashMap::new(),
             counts: Counts::default(),
@@ -268,8 +280,12 @@ impl Counter {
             })
             .collect();
         let mut needed = Vec::new();
-        for entry in entries.iter().flatten() {
-            self.need(&mut needed, entry, None);
+        for [all, rejected, phi, lost] in &entries {
+            for entry in [all, rejected, phi] {
+                self.need(&mut needed, entry, None, false);
+            }
+            let operands = [phi.0.clone(), rejected.0.clone()];
+            self.need(&mut needed, lost, Some(operands), false);
         }
         self.counts.queries += candidates.len() as u64;
         self.counts.hits += (entries.iter())
@@ -279,7 +295,7 @@ impl Counter {
         let scores = entries
             .iter()
             .map(|entries| {
-                let [all, rejected, phi, lost] = entries.clone().map(|e| self.logs[&e]);
+                let [all, rejected, phi, lost] = entries.clone().map(|e| self.log(&e));
                 let strength = match (all, rejected) {
                     (Some(all), Some(rejected)) => strength_from_logs(all, rejected),
                     _ => 0.0,
@@ -301,7 +317,7 @@ impl Counter {
     }
 
     /// The log2 count of each formula over the atoms of φ and the formula,
-    /// in one translation exec, or `None` where the count failed.
+    /// or `None` where it has none.
     pub fn log_counts(&mut self, formulas: &[Formula]) -> Vec<Option<f64>> {
         let entries: Vec<(Formula, usize)> = formulas
             .iter()
@@ -309,10 +325,10 @@ impl Counter {
             .collect();
         let mut needed = Vec::new();
         for entry in &entries {
-            self.need(&mut needed, entry, None);
+            self.need(&mut needed, entry, None, false);
         }
         self.count_all(needed);
-        entries.iter().map(|entry| self.logs[entry]).collect()
+        entries.iter().map(|entry| self.log(entry)).collect()
     }
 
     /// Records that the search waited `wait` for this counter.
@@ -345,7 +361,7 @@ impl Counter {
             };
             for (i, formula) in terms.into_iter().enumerate() {
                 let operands = operands.clone().filter(|_| i == 2);
-                self.need(&mut needed, &(formula, universe), operands);
+                self.need(&mut needed, &(formula, universe), operands, true);
             }
         }
         self.count_all(needed);
@@ -362,7 +378,7 @@ impl Counter {
                 let logs: Vec<Option<f64>> = self
                     .terms(key)
                     .into_iter()
-                    .map(|f| self.logs.get(&(f, universe)).copied().flatten())
+                    .map(|f| self.log(&(f, universe)))
                     .collect();
                 let score = match logs[..] {
                     [Some(phi), Some(candidate), Some(shared)] => {
@@ -371,7 +387,9 @@ impl Counter {
                     [Some(all), Some(rejected)] => strength_from_logs(all, rejected),
                     _ => 0.0,
                 };
-                self.similarities.insert(key.clone(), score);
+                if logs.iter().all(Option::is_some) || !past_cutoff() {
+                    self.similarities.insert(key.clone(), score);
+                }
                 score
             })
             .collect();
@@ -396,13 +414,13 @@ impl Counter {
             .collect();
         let mut needed = Vec::new();
         for entry in entries.iter().flatten() {
-            self.need(&mut needed, entry, None);
+            self.need(&mut needed, entry, None, false);
         }
         self.count_all(needed);
         let scores = entries
             .iter()
             .map(
-                |[phi, candidate]| match (self.logs[phi], self.logs[candidate]) {
+                |[phi, candidate]| match (self.log(phi), self.log(candidate)) {
                     (Some(phi), Some(candidate)) => rejection_from_logs(phi, candidate),
                     _ => 0.0,
                 },
@@ -437,14 +455,19 @@ impl Counter {
             })
             .collect();
         let mut needed = Vec::new();
-        for entry in entries.iter().flatten() {
-            self.need(&mut needed, entry, None);
+        for ([rejected, kept, phi, lost], candidate) in entries.iter().zip(candidates) {
+            let not_candidate = self.not(candidate);
+            for (whole, shared) in [(rejected, kept), (phi, lost)] {
+                self.need(&mut needed, whole, None, false);
+                let operands = [whole.0.clone(), not_candidate.clone()];
+                self.need(&mut needed, shared, Some(operands), false);
+            }
         }
         self.count_all(needed);
         let drifts = entries
             .iter()
             .map(|entries| {
-                let [rejected, kept, accepted, lost] = entries.clone().map(|e| self.logs[&e]);
+                let [rejected, kept, accepted, lost] = entries.clone().map(|e| self.log(&e));
                 Some(Drift {
                     kept: rejection_from_logs(rejected?, kept?),
                     drift: drift_from_logs(accepted?, lost?),
@@ -495,14 +518,20 @@ impl Counter {
         Formula::unary(UnaryOp::Not, formula.clone()).canonical_shared(&mut self.canonical)
     }
 
+    /// The log2 count of `entry`, or `None` when it has none: its count
+    /// failed, or the cutoff came first.
+    fn log(&self, entry: &(Formula, usize)) -> Option<f64> {
+        self.logs.get(entry).copied().flatten()
+    }
+
     /// Adds the count of `entry` to `needed`, unless it is cached or there
-    /// already. One entry that any caller needs whatever its `operands` give
-    /// is not skipped for them.
+    /// already. An entry that one caller cannot skip is not skippable.
     fn need(
         &self,
         needed: &mut Vec<Need>,
         entry: &(Formula, usize),
         operands: Option<[Formula; 2]>,
+        skippable: bool,
     ) {
         if self.logs.contains_key(entry) {
             return;
@@ -511,86 +540,177 @@ impl Counter {
         let same = |n: &&mut Need| n.universe == *universe && n.formula == *formula;
         match needed.iter_mut().find(same) {
             Some(need) if operands.is_none() => need.operands = None,
-            Some(_) => {}
+            Some(need) => need.skippable &= skippable,
             None => needed.push(Need {
                 formula: formula.clone(),
                 universe: *universe,
                 operands,
+                skippable,
             }),
         }
     }
 
-    /// Fills `logs` for every entry of `needed`, except the conjunctions
-    /// with a failed operand: one translation exec for all, and from the
-    /// first that fails, one exec per formula, several at a time.
+    /// Fills `logs` for every entry of `needed`, except the skippable
+    /// conjunctions with a failed operand. One exec translates every
+    /// formula, and once such an exec has failed, each formula gets its own.
+    /// Under LTLf the operands of a conjunction are translated in its place
+    /// and it is counted on their product. It is translated itself only when
+    /// that cannot be done. A count that the cutoff
+    /// ([`crate::oracle::process::set_cutoff`]) stopped is not a failure: it
+    /// gets no entry, and a later call with a later cutoff tries it again.
     fn count_all(&mut self, needed: Vec<Need>) {
         if needed.is_empty() {
             return;
         }
-        // The conjunctions last, so that each sees its operands fail.
-        let (conjunctions, mut needed): (Vec<Need>, Vec<Need>) =
+        let (conjunctions, plain): (Vec<Need>, Vec<Need>) =
             (needed.into_iter()).partition(|need| need.operands.is_some());
-        let plain = needed.len();
-        needed.extend(conjunctions);
-        if !self.batch_failed {
-            let formulas: Vec<&Formula> = needed.iter().map(|n| &n.formula).collect();
-            let start = Instant::now();
-            let batch = translate::batch(&formulas, self.semantics, self.limits);
-            self.counts.tool_time += start.elapsed();
-            self.counts.translations += 1;
-            self.counts.formulas += formulas.len() as u64;
-            match batch {
-                Ok(automata) => {
-                    for (need, automaton) in needed.iter().zip(automata) {
-                        if !self.skips(need) {
-                            self.count(need, Some(automaton));
-                        }
-                    }
-                    return;
-                }
-                // A batch of one was that formula's own exec.
-                Err(_) if needed.len() == 1 => return self.count(&needed[0], None),
-                Err(_) => self.batch_failed = true,
+        // Out of `self` while the counts borrow from it.
+        let mut automata = std::mem::take(&mut self.automata);
+        let mut seen = HashSet::new();
+        let mut fresh = |f: &&Formula| !automata.contains_key(*f) && seen.insert((*f).clone());
+        let mut formulas: Vec<&Formula> = (plain.iter().map(|n| &n.formula))
+            .filter(&mut fresh)
+            .collect();
+        if self.semantics == Semantics::Finite {
+            let operands = (conjunctions.iter())
+                .flat_map(|n| n.operands.iter().flatten().map(|f| (f, n.universe)))
+                .filter(|&(f, universe)| !self.failed(f, universe))
+                .map(|(f, _)| f);
+            formulas.extend(operands.filter(&mut fresh));
+        }
+        let alone = formulas.len();
+        if self.semantics == Semantics::Infinite {
+            formulas.extend((conjunctions.iter().map(|n| &n.formula)).filter(&mut fresh));
+        }
+        let translated = match self.batch(&formulas) {
+            Some(found) => found,
+            None => self.each(&formulas[..alone]),
+        };
+        automata.extend(formulas.into_iter().cloned().zip(translated));
+        for need in &plain {
+            self.count(need, automata[&need.formula].as_ref());
+        }
+        let mut left = Vec::new();
+        let mut tables = HashMap::new();
+        for need in &conjunctions {
+            if self.skips(need) {
+                continue;
+            }
+            if let Some(log) = self.product(need, &automata, &mut tables) {
+                self.counts.products += 1;
+                self.logs
+                    .insert((need.formula.clone(), need.universe), Some(log));
+            } else if let Some(automaton) = automata.get(&need.formula) {
+                self.count(need, automaton.as_ref());
+            } else {
+                left.push(need);
             }
         }
-        let (plain, conjunctions) = needed.split_at(plain);
-        self.count_each(plain);
-        self.count_each(conjunctions);
+        let formulas: Vec<&Formula> = left.iter().map(|n| &n.formula).collect();
+        for (need, automaton) in left.iter().zip(self.each(&formulas)) {
+            self.count(need, automaton.as_ref());
+        }
+        let kept = [self.phi.clone(), self.not(&self.phi.clone())];
+        let cut = past_cutoff();
+        automata.retain(|f, a| kept.contains(f) && (a.is_some() || !cut));
+        self.automata = automata;
     }
 
-    /// Counts each of `needed`, from one translation exec each.
-    fn count_each(&mut self, needed: &[Need]) {
-        let needed: Vec<&Need> = needed.iter().filter(|need| !self.skips(need)).collect();
-        let formulas: Vec<&Formula> = needed.iter().map(|n| &n.formula).collect();
+    /// [`translate::batch`], with its cost recorded, and `None` from the
+    /// first batch that fails.
+    fn batch(&mut self, formulas: &[&Formula]) -> Option<Vec<Option<Raw>>> {
+        if formulas.is_empty() {
+            return Some(Vec::new());
+        }
+        if self.batch_failed {
+            return None;
+        }
         let start = Instant::now();
-        let automata = translate::each(&formulas, self.semantics, self.limits);
+        let automata = translate::batch(formulas, self.semantics, self.limits);
+        self.counts.tool_time += start.elapsed();
+        self.counts.translations += 1;
+        self.counts.formulas += formulas.len() as u64;
+        match automata {
+            Ok(automata) => Some(automata.into_iter().map(Some).collect()),
+            // A batch of one was that formula's own exec.
+            Err(_) if formulas.len() == 1 => Some(vec![None]),
+            Err(_) if past_cutoff() => Some(formulas.iter().map(|_| None).collect()),
+            Err(_) => {
+                self.batch_failed = true;
+                None
+            }
+        }
+    }
+
+    /// [`translate::each`], with its cost recorded, and `None` for a failed
+    /// translation.
+    fn each(&mut self, formulas: &[&Formula]) -> Vec<Option<Raw>> {
+        let start = Instant::now();
+        let automata = translate::each(formulas, self.semantics, self.limits);
         self.counts.tool_time += start.elapsed();
         self.counts.translations += formulas.len() as u64;
         self.counts.formulas += formulas.len() as u64;
-        for (need, automaton) in needed.into_iter().zip(automata) {
-            self.count(need, automaton.ok());
+        automata.into_iter().map(Result::ok).collect()
+    }
+
+    /// The log2 count of the conjunction `need` on the product of its
+    /// operands' `automata`, under LTLf, where both are there and the
+    /// product is within its bound. `tables` keeps the first operand, φ or
+    /// ¬φ, for the next conjunction over the same atoms.
+    fn product(
+        &self,
+        need: &Need,
+        automata: &HashMap<Formula, Option<Raw>>,
+        tables: &mut HashMap<(Formula, Vec<String>), Option<Operand>>,
+    ) -> Option<f64> {
+        if self.semantics == Semantics::Infinite || past_cutoff() {
+            return None;
         }
+        let [left, right] = need.operands.as_ref()?;
+        let (first, second) = (
+            automata.get(left)?.as_ref()?,
+            automata.get(right)?.as_ref()?,
+        );
+        let atoms = product::atoms(first, second);
+        let second = Operand::new(second, &atoms)?;
+        let first = (tables.entry((left.clone(), atoms.clone())))
+            .or_insert_with(|| Operand::new(first, &atoms))
+            .as_ref()?;
+        product::log_count(
+            first,
+            &second,
+            need.universe,
+            product::PRODUCT_WORK,
+            past_cutoff,
+        )
     }
 
-    /// Whether `need` is a conjunction with a failed operand, which is then
-    /// recorded as skipped. It gets no entry in `logs`, since its count was
-    /// not tried.
+    /// Whether the count of `formula` was tried and failed.
+    fn failed(&self, formula: &Formula, universe: usize) -> bool {
+        (self.logs.get(&(formula.clone(), universe))).is_some_and(Option::is_none)
+    }
+
+    /// Whether `need` is a skippable conjunction with a failed operand, which
+    /// is then recorded as skipped. It gets no entry in `logs`, since its
+    /// count was not tried.
     fn skips(&mut self, need: &Need) -> bool {
-        let failed = need.operands.iter().flatten().any(|operand| {
-            let log = self.logs.get(&(operand.clone(), need.universe));
-            log.is_some_and(Option::is_none)
-        });
-        self.counts.skipped += u64::from(failed);
-        failed
+        let mut operands = need.operands.iter().flatten();
+        let skips = need.skippable && operands.any(|f| self.failed(f, need.universe));
+        self.counts.skipped += u64::from(skips);
+        skips
     }
 
-    /// Counts `need` on its automaton, where the translation gave one.
-    fn count(&mut self, need: &Need, automaton: Option<Raw>) {
+    /// Counts `need` on its automaton, where the translation gave one. A
+    /// count that the cutoff may have stopped is not recorded.
+    fn count(&mut self, need: &Need, automaton: Option<&Raw>) {
         let universe = need.universe;
         let log = automaton.and_then(|a| match self.semantics {
-            Semantics::Infinite => self.log_count(&a, universe).ok(),
-            Semantics::Finite => self.log_count_finite(&a, universe).ok(),
+            Semantics::Infinite => self.log_count(a, universe).ok(),
+            Semantics::Finite => self.log_count_finite(a, universe).ok(),
         });
+        if log.is_none() && past_cutoff() {
+            return;
+        }
         self.counts.failures += u64::from(log.is_none());
         self.logs.insert((need.formula.clone(), universe), log);
     }
@@ -717,11 +837,7 @@ impl Counter {
                 terms.push(dot.log2() + prefix_scale + scale);
             }
         }
-        let top = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        if top == f64::NEG_INFINITY {
-            return Ok(top);
-        }
-        Ok(top + terms.iter().map(|t| (t - top).exp2()).sum::<f64>().log2())
+        Ok(log_sum(&terms))
     }
 
     /// The log2 count of the finite words of length 1 to [`BOUND`] over a
@@ -733,9 +849,18 @@ impl Counter {
     /// counted over the atoms it mentions, so few go to Ganak.
     fn log_count_finite(&mut self, automaton: &Raw, universe: usize) -> Result<f64, String> {
         let mut edges = Vec::new();
+        // Few labels are distinct, and a wide one has a large table.
+        let mut counted: HashMap<&Guard, f64> = HashMap::new();
         for (source, out) in automaton.edges.iter().enumerate() {
             for edge in out {
-                let models = self.guard_models(&edge.guard, universe)?;
+                let models = match counted.get(&edge.guard) {
+                    Some(&models) => models,
+                    None => {
+                        let models = self.guard_models(&edge.guard, universe)?;
+                        counted.insert(&edge.guard, models);
+                        models
+                    }
+                };
                 let marked = edge.marks | automaton.state_marks[source] != 0;
                 edges.push((source as u32, edge.target, models, marked));
             }
@@ -761,11 +886,7 @@ impl Counter {
             scale += top;
             weights = next;
         }
-        let top = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        if top == f64::NEG_INFINITY {
-            return Ok(top);
-        }
-        Ok(top + terms.iter().map(|t| (t - top).exp2()).sum::<f64>().log2())
+        Ok(log_sum(&terms))
     }
 
     /// The letters of `automaton` over the universe: the classes of
@@ -906,7 +1027,9 @@ impl Counter {
                 let start = Instant::now();
                 let models = ganak::count(&local, mentioned, self.limits).ok();
                 self.counts.tool_time += start.elapsed();
-                self.ganak.insert(local, models);
+                if models.is_some() || !past_cutoff() {
+                    self.ganak.insert(local, models);
+                }
                 models
             }
         };
@@ -1647,6 +1770,16 @@ fn rescaled<K: Ord>(mut weights: BTreeMap<K, f64>) -> (BTreeMap<K, f64>, f64) {
     (weights, top.log2())
 }
 
+/// The log2 of the sum of the numbers whose log2 are `terms`, `-inf` for
+/// none.
+fn log_sum(terms: &[f64]) -> f64 {
+    let top = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if top == f64::NEG_INFINITY {
+        return top;
+    }
+    top + terms.iter().map(|t| (t - top).exp2()).sum::<f64>().log2()
+}
+
 /// The edges of `automaton` as a graph, each with its own acceptance sets
 /// and those of its source state. Spot prints no edge whose label is
 /// false.
@@ -1733,21 +1866,23 @@ fn renumber_all(guards: &[Guard]) -> (Vec<Guard>, usize) {
             }
         }
     }
-    fn map(guard: &Guard, index: &HashMap<usize, usize>) -> Guard {
-        match guard {
-            Guard::True => Guard::True,
-            Guard::False => Guard::False,
-            Guard::Ap(i) => Guard::Ap(index[i]),
-            Guard::Not(g) => Guard::Not(Box::new(map(g, index))),
-            Guard::And(g, h) => Guard::And(Box::new(map(g, index)), Box::new(map(h, index))),
-            Guard::Or(g, h) => Guard::Or(Box::new(map(g, index)), Box::new(map(h, index))),
-        }
-    }
     let mut mentioned = BTreeSet::new();
     guards.iter().for_each(|g| collect(g, &mut mentioned));
     let index: HashMap<usize, usize> = mentioned.iter().enumerate().map(|(n, &i)| (i, n)).collect();
-    let local = guards.iter().map(|g| map(g, &index)).collect();
+    let local = guards.iter().map(|g| renamed(g, &index)).collect();
     (local, mentioned.len())
+}
+
+/// `guard` with each AP i as `index[&i]`.
+fn renamed(guard: &Guard, index: &HashMap<usize, usize>) -> Guard {
+    match guard {
+        Guard::True => Guard::True,
+        Guard::False => Guard::False,
+        Guard::Ap(i) => Guard::Ap(index[i]),
+        Guard::Not(g) => Guard::Not(Box::new(renamed(g, index))),
+        Guard::And(g, h) => Guard::And(Box::new(renamed(g, index)), Box::new(renamed(h, index))),
+        Guard::Or(g, h) => Guard::Or(Box::new(renamed(g, index)), Box::new(renamed(h, index))),
+    }
 }
 
 /// The models of `guard` over APs `0..n`, `n` at most
@@ -1778,7 +1913,30 @@ fn table_mask(n: usize) -> u64 {
     }
 }
 
+/// The truth table of `guard` over the APs of a table of `words` words.
 fn evaluate(guard: &Guard, words: usize) -> Vec<u64> {
+    match guard {
+        Guard::And(g, h) => {
+            let mut table = evaluate(g, words);
+            combine(&mut table, h, |a, b| a & b);
+            table
+        }
+        Guard::Or(g, h) => {
+            let mut table = evaluate(g, words);
+            combine(&mut table, h, |a, b| a | b);
+            table
+        }
+        _ => {
+            let mut table = vec![0; words];
+            combine(&mut table, guard, |_, b| b);
+            table
+        }
+    }
+}
+
+/// Puts `op` of itself and the same word of `guard`'s table in each word of
+/// `table`. A literal is read off its index, with no table of its own.
+fn combine(table: &mut [u64], guard: &Guard, op: impl Fn(u64, u64) -> u64) {
     const PATTERNS: [u64; 6] = [
         0xAAAA_AAAA_AAAA_AAAA,
         0xCCCC_CCCC_CCCC_CCCC,
@@ -1787,24 +1945,28 @@ fn evaluate(guard: &Guard, words: usize) -> Vec<u64> {
         0xFFFF_0000_FFFF_0000,
         0xFFFF_FFFF_0000_0000,
     ];
-    match guard {
-        Guard::True => vec![!0; words],
-        Guard::False => vec![0; words],
-        Guard::Ap(i) if *i < 6 => vec![PATTERNS[*i]; words],
-        Guard::Ap(i) => (0..words)
-            .map(|w| if (w >> (i - 6)) & 1 == 1 { !0 } else { 0 })
-            .collect(),
-        Guard::Not(g) => evaluate(g, words).into_iter().map(|w| !w).collect(),
-        Guard::And(g, h) => evaluate(g, words)
-            .into_iter()
-            .zip(evaluate(h, words))
-            .map(|(a, b)| a & b)
-            .collect(),
-        Guard::Or(g, h) => evaluate(g, words)
-            .into_iter()
-            .zip(evaluate(h, words))
-            .map(|(a, b)| a | b)
-            .collect(),
+    // Negates every word when `negated` is all ones.
+    let (negated, positive) = match guard {
+        Guard::Not(g) => (!0, &**g),
+        _ => (0, guard),
+    };
+    match positive {
+        Guard::True => table.iter_mut().for_each(|a| *a = op(*a, !negated)),
+        Guard::False => table.iter_mut().for_each(|a| *a = op(*a, negated)),
+        Guard::Ap(i) if *i < 6 => {
+            let word = PATTERNS[*i] ^ negated;
+            table.iter_mut().for_each(|a| *a = op(*a, word));
+        }
+        Guard::Ap(i) => {
+            for (w, a) in table.iter_mut().enumerate() {
+                let word = if (w >> (i - 6)) & 1 == 1 { !0 } else { 0 };
+                *a = op(*a, word ^ negated);
+            }
+        }
+        _ => {
+            let other = evaluate(positive, table.len());
+            (table.iter_mut().zip(other)).for_each(|(a, b)| *a = op(*a, b ^ negated));
+        }
     }
 }
 

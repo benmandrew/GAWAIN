@@ -172,7 +172,7 @@ Two other monotone counts were built and measured, and both were rejected.
 
 ### Cost and caching
 
-Each new candidate costs two automata, one for φ' and one for `φ & φ'`. φ's own count is computed once per universe. All three caches key on `canonical()` and never rename atoms. The similarity is relative to the fixed φ, and φ's atoms name model variables. The caches hold the log count per (formula, universe), the similarity per candidate, and the Ganak count per label. Within one count, each row and each monoid element is interned once, with its successor under each letter, and each element with its accepting states (see "Interned rows"). A failed translation is cached as a failure, as PEREDUR caches an `ltl2tgba` timeout.
+Each new candidate costs two automata, one for φ' and one for `φ & φ'`. Under LTLf it costs only the first, since `φ & φ'` is counted on the product of φ's automaton and that of φ' (see "Conjunctions on a product"). φ's own count is computed once per universe. All three caches key on `canonical()` and never rename atoms. The similarity is relative to the fixed φ, and φ's atoms name model variables. The caches hold the log count per (formula, universe), the similarity per candidate, and the Ganak count per label. Within one count, each row and each monoid element is interned once, with its successor under each letter, and each element with its accepting states (see "Interned rows"). A failed translation is cached as a failure, as PEREDUR caches an `ltl2tgba` timeout.
 
 Every formula of one generation goes to `ltl2tgba` (`ltlf2dfa` under LTLf) on one stdin, one formula per line, and the HOA documents come back in order. If a batch fails, each formula is retried in its own exec, four at a time, and the later calls of that run translate that way from the start, so one formula that blows up costs only itself (see "Parallel retries"). `score` also runs the counts on a second thread while the oracle checks the same candidates, since the two are independent. The counter reports `time` (wall time in the counter), `tool_time` (the part spent in `ltl2tgba` and Ganak) and `wait` (the part the search waited for after the oracle had finished).
 
@@ -229,6 +229,31 @@ Six LTLf searches' candidates were replayed by `count_bench --finite`, once per 
 | 6 | 13 | 511 | 53.7 s | 20.6 s | 12 | 6 | 6 |
 
 Every formula that both builds counted has an identical log count. The limit is wall time, so a formula that needs close to 2 s can pass in one run and fail in the next, and four execs at once add to the load. In this replay 2 formulas of dump 1 failed only in the new build, and 3 of dump 3 only in the old one.
+
+### Conjunctions on a product
+
+Under LTLf the counter keeps φ's automaton for the run and counts `φ & φ'` on its product with the automaton of φ', which it needs for φ' itself. `ltlf2dfa`'s automata are deterministic and accept a word by its last transition, so a word is in both languages exactly when both runs end on an accepting transition. `count::product` builds the reachable pairs of states only, to depth 20, and counts the words over them as the single-automaton count does. The same product serves every other conjunction the counter asks for: `¬φ & ¬φ'` on the rejected side, `φ & ¬φ'` for the axes, and the drifts.
+
+An edge of the product reads the valuations that both labels accept. Each automaton's distinct labels become truth tables over the atoms of both, and the number of common valuations is looked up by the pair of labels, counted when the pair is first met. A pair of states then costs the product of its out-degrees, and never the 2^n letters of the alphabet. On dump 4 below, the widest at 17 atoms, the largest product has 425 pairs of states and takes about 40 ms.
+
+A product may spend 2^28 steps, where a step is a pair of edges or a word of a truth table, and a stored edge costs 16. Past that bound, past 20 atoms, or without both automata, the conjunction is translated as before. The largest product of dump 1 has 223,075 pairs and 5.8 million edges, spends 1.4 × 10^8 steps, and takes 0.7 s.
+
+The six dumps were replayed as in "Parallel retries", here with the build of that section as the old one.
+
+| Dump | Count time before | Count time after | Failures before | Failures after | Execs before | Execs after | Products |
+|---|---|---|---|---|---|---|---|
+| 1 | 27.6 s | 9.2 s | 15 | 0 | 111 | 2 | 54 |
+| 2 | 33.2 s | 19.6 s | 3 | 2 | 694 | 210 | 705 |
+| 3 | 18.5 s | 13.1 s | 4 | 6 | 267 | 138 | 152 |
+| 4 | 23.1 s | 15.6 s | 8 | 8 | 168 | 89 | 107 |
+| 5 | 21.9 s | 20.0 s | 7 | 6 | 235 | 65 | 111 |
+| 6 | 21.0 s | 15.0 s | 6 | 6 | 506 | 264 | 242 |
+
+Of the 2,859 formulas, 2,694 have an identical count in both builds and 49 have none in either. Another 95 counts differ by rounding, by at most 1.8 × 10^-13 in the base-2 logarithm, since the two automata sum the same words in a different order. Of the 1,533 candidate scores, 73 change by rounding, by at most 7 × 10^-16, and 17 candidates that scored 0 for want of a conjunction now have a score, 15 of them in dump 1. Two candidates of dump 3 went the other way: the translation of φ' itself ran out at the 2 s limit in the new build. What is left of the count time is mostly such translations of φ'.
+
+Under LTL the conjunction is still translated. A trial counted 487 conjunctions from three searches both ways, on the translation and on the product of the two Büchi automata, with no mismatch. The product saved no time: the counts took 0.15 s, 1.10 s, and 16.48 s on the translations, and 0.17 s, 0.86 s, and 19.39 s on the products, and one product took 62 times as long as its translation.
+
+The strength-only side needs no conjunction. It counts ⊤ and ¬φ', each on its own automaton, so the product leaves it as it was, and no count is ever found as the difference of two others.
 
 ### Interned rows
 
@@ -830,7 +855,7 @@ No signal handler runs. `process::on_sigterm` blocks SIGTERM in every thread and
 
 **Run deadline.** `--deadline SECS` is the wall time, from the start of the process, by which a run has written its output. It is off by default. The rules are those of PEREDUR's `"finish"` mode. The search stops a reserve before the deadline: a twentieth of it, between 30 and 600 s, and at most half of it. The last tool call ends a margin before the deadline: a tenth of the reserve, between 5 and 60 s, and at most half of it.
 
-One time in `oracle::process` (`set_cutoff`) bounds every tool call. A call still running then is killed, and a later one starts nothing, so each reads as a failed call and never as a verdict. The oracle does not remember an `Unknown` given after that time, so the gate can ask the formula again. During the search the time is the stop. An unfinished generation is discarded, since its missing answers would read as failures, and the run goes on with the population of the last whole one. The gate then has until the end time. Past it, a pair not yet decided reads as not proved, as a timed-out pair always has, so it keeps a repair and drops none. The climb may use half of the time left when it starts, and past that it takes no step. If the maximality step after the climb is cut, the run reports the repairs from before the climb. Every reported repair has M ⊨ φ′ proved. What can be incomplete is the filter for valid repairs and repairs that imply ¬φ, the maximality, and the flags.
+One time in `oracle::process` (`set_cutoff`) bounds every tool call. A call still running then is killed, and a later one starts nothing, so each reads as a failed call and never as a verdict. The oracle does not remember an `Unknown` given after that time, so the gate can ask the formula again. The counter in the same way remembers no count that ended without a result after that time, and it does not report it under `failures`. A product of two automata, which runs in process, asks for the time as it goes and stops with no count. During the search the time is the stop. An unfinished generation is discarded, since its missing answers would read as failures, and the run goes on with the population of the last whole one. The gate then has until the end time. Past it, a pair not yet decided reads as not proved, as a timed-out pair always has, so it keeps a repair and drops none. The climb may use half of the time left when it starts, and past that it takes no step. If the maximality step after the climb is cut, the run reports the repairs from before the climb. Every reported repair has M ⊨ φ′ proved. What can be incomplete is the filter for valid repairs and repairs that imply ¬φ, the maximality, and the flags.
 
 The JSON says which. `stopped_by` is `deadline` when the deadline ended the search. The `deadline` object, absent without the flag and on a killed run, holds `limit`, `stop`, and `end` in seconds, `stopped_search`, `discarded_generation` (`null` if none), `cut_calls` (tool calls killed or refused over the whole run), `filter_cut`, `unchecked_pairs` (maximality pairs sent to Spot in a cut batch), `flags_cut`, `climb_stopped`, and `climb_discarded`. A repair has no `initial_trivial` when that batch was cut. If the initial-state query is cut, `initial_error` says so, and the filter for such repairs does not apply.
 
