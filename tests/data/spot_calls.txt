@@ -1,0 +1,474 @@
+# ltl2tgba -D -H -F -
+G !(a1 | !a0 | !a1 | !a2)
+# ltl2tgba -D -H -F -
+G(x0 & x1) U G x1
+G(x0 & x1) & G(x0 & x1) U G x1
+x1 U F x0
+G(x0 & x1) & x1 U F x0
+G X x1
+G X x1 & G(x0 & x1)
+x1 & (!x0 | G x0)
+x1 & G(x0 & x1) & (!x0 | G x0)
+!x0 U G x0
+G(x0 & x1) & !x0 U G x0
+x1 & G x1
+x1 & G x1 & G(x0 & x1)
+# ltl2tgba -D -H -F -
+F F(a0 U X X a2)
+# ltl2tgba -D -H -F -
+G(!a1 | F X X a2) & G((a0 U (a1 | G F X G a1)) U X X a2)
+# ltl2tgba -D -H -F -
+F(G a1 & (a0 U a1) U X X a2)
+# ltl2tgba -D -H -F -
+G((a1 | G F X(!a0 | G a1)) U !a0) & G((a0 U (a1 | G F X G a1)) U X X a2)
+# ltl2tgba -D -H -F -
+G((a0 U G F X G a1) U F X a2) & G((a0 U (a1 | G F X G a1)) U X X a2)
+# ltl2tgba -D -H -F -
+G((a1 -> !a2) | (a2 U (!a1 | G F X G(a1 <-> !a0))) U X X(a1 | a2))
+# ltl2tgba -D -H -F -
+p_c1_t4 | X !(!(p_c1_t3 & p_c1_t4) & (p_c0_t9 | p_c1_t3 | p_c1_t4))
+(p_c1_t4 | X !(!(p_c1_t3 & p_c1_t4) & (p_c0_t9 | p_c1_t3 | p_c1_t4))) & p_c1_t4 R (p_c1_t4 | !(p_c0_t9 | p_c1_t3))
+# ltl2tgba -D -H -F -
+G((a0 U (a1 | G F X G a1)) U X X a2) & G((a0 U (a0 | a1 | G F(a0 & X G a1))) U X X(a2 | !a0))
+# ltl2tgba -D -H -F -
+G(!a0 | ((a0 | a2) U (a1 | G F X G a1)) W (a2 & X X a2)) & G((a0 U (a1 | G F X G a1)) U X X a2)
+# ltl2tgba -D -H -F -
+F(!p_someoneincs -> p_someoneincs)
+F(!p_someoneincs -> p_someoneincs) & G F p_someoneincs
+p_someoneincs U G p_someoneincs
+G F p_someoneincs & p_someoneincs U G p_someoneincs
+F G F X !p_someoneincs
+F G F X !p_someoneincs & G F p_someoneincs
+# ltl2tgba -H
+!(G(G p_c1_t3 & !p_c1_t4 -> p_c0_t9 & p_c1_t4))
+# ltl2tgba -H
+!((!p_c0_t9 <-> p_c3_t8__c2_t6) R (!p_c0_t3 & !p_c0_t8 | p_c3_t8__c2_t6 | p_c0_t3 R (p_c0_t8 | !p_c0_t9)) & !p_c0_t8)
+# ltl2tgba -H
+!(G((!p_c1_t4 | (p_c1_t4 & !p_c1_t6) U !p_c0_t6) & (!p_c1_t4 | F(!p_c0_t6 & p_c1_t4))))
+# ltl2tgba -H
+!(G((p_a2_SIGSTOP <-> p_a23_SIGTTIN) | !((!p_a21_SIGVTALRM | p_a23_SIGTTIN) & p_a23_SIGTTIN R (!(p_a21_SIGVTALRM | p_a3_SIGTTIN -> !p_a21_SIGVTALRM) | p_a2_SIGSTOP))))
+# ltl2tgba -H
+!(X(G p_c0_t9 -> p_c1_t3) & !p_c1_t3)
+# ltl2tgba -H
+!(p_c4_t2 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G F !(p_c2_t5 | p_c4_t2)) & !p_c4_t13)
+# ltl2tgba -H
+!(p_c4_t2 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(F !(p_c2_t5 | p_c4_t2 | p_c4_t16) W G(!p_c2_t5 & !p_c4_t2)) & !p_c2_t5))
+# ltl2tgba -H
+!(!((p_c4_t2 | p_c4_t13) R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G !p_c2_t5)))
+# ltl2tgba -H
+!(p_c2_t5 R F(p_c4_t16 | !p_c4_t13 -> X !X p_c2_t5))
+# ltl2tgba -H
+!(G((p_a2_SIGSTOP | p_a21_SIGVTALRM) & !p_a21_SIGVTALRM | !(p_a3_SIGTTIN & !p_a2_SIGSTOP & (p_a3_SIGTTIN U p_a2_SIGSTOP | p_a23_SIGTTIN))))
+# ltl2tgba -H
+!(G F((!p_c1_t4 | !p_c1_t6 U !p_c0_t6) & !(!p_c0_t6 <-> p_c0_t3)))
+# ltl2tgba -H
+!(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !p_c0_t9)))
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F(c & !a) & !b | !c)
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !((F a | b) & (F b | b) & F a)
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F(a | !c) & F c & (F !a & !a | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F(b | a) & (F(c & !a) | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & F(b & !a) & F(c & !(b <-> a) | !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & (F(c & !(a | !c)) & !b | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F(b | a | !b) & (F b & !(b & !c) | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F(c & !(a | !c)))
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(true) & !(F !var1)
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F b & (F(c & !a) & !b | b))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & (F(c & !a) & !b | !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F !a & F a & (F(c & a) | (b -> !a)))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F(b <-> c) & F(c -> !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F b & (!b | !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F(c & !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & (F(c & !a) & (!(b & a) | !b)))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b)
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(F a & F b & (F(c & !a) & !b | !(c | a))) & !(F a & F b & (F(c & !a) & !b | !(c | a) & b))
+(F a & F b & (F(c & !a) & !b | !(c | a))) & !(F a & F b & (F(c & !a) & !b | !(c | a | !b)))
+(F a & F b & (F(c & !a) & !b | !(c | a))) & !(F a & F b & (F(c & !a) & !b | !(c | a) & !a))
+(F a & F b & (F(c & !a) & !b | !(c | a))) & !(F a & F b & (F(c & !a) & !b | !(c | a) & !c))
+(F a & F b & (F(c & !a) & !b | !(c | a))) & !(F a & F(b & !a) & (F(c & !a) & !b | !(c | a)))
+(F a & F b & (F(c & !a) & !b | !(c | a))) & !(F a & F(b & !c) & (F(c & !a) & !b | !(c | a)))
+(F a & F b & (F(c & !a) & !b | !(c | a))) & !(F(a & !b) & F b & (F(c & !a) & !b | !(c | a)))
+(F a & F b & (F(c & !a) & !b | !(c | a))) & !(F(a & !c) & F b & (F(c & !a) & !b | !(c | a)))
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F !a | b)
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F(c & !a) & (F(c & !a) & !b | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & (F(c & !a) & !b) | !c)
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F b & (F(c & !(a & b)) & (!b | a) | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & F(c & !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !((F a | b | !b) & F c)
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F b & (F !a | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !((X F b | F !c) W G !(F c -> b W !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F(b | a) & (!b | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F b)
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & F(c & (!a | !c)))
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F !a & F !b & (F(c & !a) & b | !b))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & (F c & F a & !b | !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F(a | c) & (F !(c & !a) & !b | !(c & b | a)))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F b & (F(c & b & !a) & !b | !c | !b))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F !a & F !b & F(c & !(b & a)))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & (F(c & !a) & !b | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & (F b & (F a | !c)) & (F(c & !a) | b))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F(c & !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F !a & F !b & (!c | a | c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & (F(c & !a) & (!b | !a)))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F c & (F(c & !a) & !b | !c))
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(true) & !(F !var1)
+(true) & !(var1 W !G X var1)
+(true) & !(var1 U F !var1)
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(true) & !(F !var1 | !var1)
+(true) & !(!G X var1)
+(true) & !(F !var1)
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(!G X var1) & !(false)
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(F a & F b & (F(c & !a) & !b) & (F a & F(c & !a) & (F(c & !a) & !b | !c))) & !(F a & F(c & !a) & (F(c & !a) & !b | !(c | a)))
+(F a & F b & (F(c & !a) & !b) & (F a & F(c & !a) & (F(c & !a) & !b | !c))) & !(F a & F(c & !a) & (F(c & !a) & !b | !c & !a))
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(true) & !(F(var1 -> X F var1))
+(true) & !(F !var1)
+(true) & !(F F !var1)
+(true) & !(!G X var1)
+(true) & !(!(G var1 & !var1))
+# ltlf2dfa --mtdfa-dot --translation=direct -F -
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F(a | c) & (F(c & !a) & !b | !(c | a)))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & F b & (F(c & !a) | b))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F(b -> a) & F !b & F(c & !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & (F(c & !a) & !b | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & (F(c & !a) & !b & !b | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F c & F b & (F(c & !a) & (!(b & a) | !a)))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & (F(c & (!a | c)) & !(b & a)))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F(a | b) & F b & (F(c & !a) & (!b | a) | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F a & (!b | !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & F(c & !a))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F(a | b) & F((c | a) & !a) & (F c & !b | !c))
+(!a & !b & !c | a & !b & !c | !a & b & !c | !a & !b & c) & !(F b & F c U F b & F(c & !a))
+# ltlf2dfa -Ht -F -
+G X F var1
+G !var1 & G X F var1
+var1 & X F !var1
+var1 & X F !var1 & G !var1
+X F !var1
+X F !var1 & G !var1
+# ltlf2dfa -Ht -F -
+!G !var1 & G(var1 | X var1)
+G !var1 & G(var1 | X var1)
+# ltlf2dfa -Ht -F -
+var1 W !G X var1
+G !var1 & var1 W !G X var1
+var1 U F !var1
+G !var1 & var1 U F !var1
+!var1 & X !var1
+!var1 & X !var1 & G !var1
+# ltlf2dfa -Ht -F -
+!inc & (init_counter_0 -> X counter_0) & (init_counter_1 -> X(counter_1 & init_counter_2)) & (init_counter_2 -> X counter_2) & (!X !counter_0 -> init_counter_0) & (!X !counter_1 -> init_counter_1) & (!X !counter_2 -> init_counter_2) & (G(!inc -> !X !inc) -> !X !F(!counter_0 & !counter_1 & !counter_2) & !X !G((inc -> X carry_0) & (!X !carry_0 -> inc) & (!X !carry_1 -> counter_0 & !X !carry_0) & (!X !carry_2 -> counter_1 & !X !carry_1) & (!X !counter_0 -> !(counter_0 <-> !X !carry_0)) & (!X !counter_2 -> !(counter_2 <-> !X !carry_2)) & (!(counter_0 <-> X carry_0) -> X counter_0) & (!(counter_2 <-> X carry_2) -> X counter_2) & (counter_0 & X carry_0 -> X carry_1) & (counter_1 & (!counter_1 | X carry_1) -> X carry_2)))
+# ltlf2dfa -Ht -F -
+X G !F !var1
+X G !F !var1 & G !var1
+# ltlf2dfa -Ht -F -
+init_counter_2 & !inc & (counter_1 -> X(counter_1 & init_counter_2)) & (!init_counter_0 -> X init_counter_1) & (!X !counter_2 -> !init_counter_2) & (!X(inc -> !counter_1) -> !init_counter_1) & (G((init_counter_1 -> inc) -> !(!carry_2 & X !carry_0)) -> !X !F(init_counter_0 & !counter_2 & (counter_0 <-> !counter_1)) & !X !G((counter_2 -> X !carry_0) & (!carry_2 -> X !counter_1) & (!counter_2 -> X(counter_2 -> carry_2)) & (!X inc -> !(!X !(carry_1 <-> !init_counter_1) <-> counter_0 | counter_1)) & (!X !carry_0 -> (inc <-> !counter_0)) & (!X !counter_0 -> !(!X !carry_0 <-> (carry_2 -> counter_0))) & (!X !(!init_counter_0 -> carry_2) -> !X !carry_1 & (counter_1 | !carry_1)) & (!X(carry_0 & !counter_2) -> !(!counter_2 <-> !X(init_counter_1 <-> !init_counter_2))) & (!X(carry_2 | !(carry_1 | inc)) -> counter_1 & !X carry_0) & (!(!counter_0 <-> X !carry_0) -> X !counter_0) & (carry_0 & X !carry_0 -> X(carry_1 -> counter_1)) & (X !carry_1 & (carry_1 | counter_1) -> X !carry_2))) & ((init_counter_2 -> !counter_2) -> X(counter_2 & !carry_1)) & X !counter_0 U X !counter_2
+# ltlf2dfa -Ht -F -
+!inc & (init_counter_0 -> X counter_0) & (init_counter_1 -> X(counter_1 & init_counter_2)) & (init_counter_2 -> X counter_2) & (!X !counter_0 -> init_counter_0) & (!X !counter_1 -> init_counter_1) & (!X !counter_2 -> init_counter_2) & (G(!inc -> !X !inc) -> !X !F(!counter_0 & !counter_1 & !counter_2) & !X !G(X counter_1 & (counter_2 | (counter_0 & X carry_0 -> X carry_1)) & (inc -> X carry_0) & (!X !carry_0 -> inc) & (!X !carry_1 -> counter_0 & !X !carry_0) & (!X !carry_2 -> counter_1 & !X !carry_1) & (!X !counter_0 -> !(counter_0 <-> !X !carry_0)) & (!X !counter_1 -> !(counter_1 <-> !X !carry_1)) & (!X !counter_2 -> !(counter_2 <-> !X !carry_2)) & (!(counter_0 <-> X carry_0) -> X counter_0) & (!(counter_2 <-> X carry_2) -> X counter_2) & (counter_1 & X carry_1 -> X carry_2))) & (G(!inc -> !X !inc) -> !X !F(!counter_0 & !counter_1 & !counter_2) & !X !G((inc -> X carry_0) & (!X !carry_0 -> inc) & (!X !carry_1 -> counter_0 & !X !carry_0) & (!X !carry_2 -> counter_1 & !X !carry_1) & (!X !counter_0 -> !(counter_0 <-> !X !carry_0)) & (!X !counter_1 -> !(counter_1 <-> !X !carry_1)) & (!X !counter_2 -> !(counter_2 <-> !X !carry_2)) & (!(counter_0 <-> X carry_0) -> X counter_0) & (!(counter_1 <-> X carry_1) -> X counter_1) & (!(counter_2 <-> X carry_2) -> X counter_2) & (counter_0 & X carry_0 -> X carry_1) & (counter_1 & X carry_1 -> X carry_2)))
+# ltlf2dfa -Ht -F -
+(init_counter_0 -> X counter_0) & (init_counter_1 -> X(counter_1 & init_counter_2)) & (init_counter_2 -> X counter_2) & (!X !counter_0 -> init_counter_0) & (!X !counter_1 -> init_counter_1) & (!X !counter_2 -> init_counter_2) & (G(!inc -> !X !inc) -> !X !F(!counter_0 & !counter_1 & !counter_2) & !X !G((counter_2 | (counter_0 & X carry_0 -> X carry_1)) & (inc -> X carry_0) & (!X !carry_0 -> inc) & (!X !carry_1 -> counter_0 & !X !carry_0) & (!X !carry_2 -> counter_1 & !X !carry_1) & (!X !counter_0 -> !(counter_0 <-> !X !carry_0)) & (!X !counter_1 -> !(counter_1 <-> !X !carry_1)) & (!X !counter_2 -> !(counter_2 <-> !X !carry_2)) & (!(counter_0 <-> X carry_0) -> X counter_0) & (!(counter_1 <-> X carry_1) -> X counter_1) & (!(counter_2 <-> X carry_2) -> X counter_2) & (counter_1 & X carry_1 -> X carry_2)))
+# ltlf2dfa -Ht -F -
+X(var1 & F !var1)
+X(var1 & F !var1) & G !var1
+G X var1
+G !var1 & G X var1
+var1 & !G X var1
+var1 & !G X var1 & G !var1
+!X X var1
+!X X var1 & G !var1
+# ltlf2dfa -Ht -F -
+!inc & (init_counter_1 -> X(counter_1 & init_counter_2)) & (init_counter_2 -> X counter_2) & (!X !counter_0 -> init_counter_0) & (!X !counter_1 -> init_counter_1) & (!X !counter_2 -> init_counter_2) & (G(!inc -> !X !inc) -> !X !F(!counter_0 & !counter_1 & !counter_2) & (counter_1 | !X !G((!carry_0 | (!X !counter_1 -> !(counter_1 <-> !X !carry_1))) & (inc -> X carry_0) & (!X !carry_0 -> inc) & (!X !carry_1 -> counter_0 & !X !carry_0) & (!X !carry_2 -> counter_1 & !X !carry_1) & (!X !counter_0 -> !(counter_0 <-> !X !carry_0)) & (!X !counter_2 -> !(counter_2 <-> !X !carry_2)) & (!(counter_0 <-> X carry_0) -> X counter_0) & (!(counter_1 <-> X carry_1) -> X counter_1) & (!(counter_2 <-> X carry_2) -> X counter_2) & (counter_0 & X carry_0 -> X carry_1) & (counter_1 & X carry_1 -> X carry_2))))
+# ltlf2dfa -Ht -F -
+!F X var1
+!F X var1 & G !var1
+# ltlf2dfa -Ht -F -
+F(var1 -> X F var1)
+F(var1 -> X F var1) & G !var1
+F F !var1
+F F !var1 & G !var1
+!G X var1
+!G X var1 & G !var1
+# ltlfilt -F - -r
+(a0 -> G a1) W X !a1
+F(F !(X G !(F a0 | !a1) U G a1) & !a1)
+G(a1 W F G F a0) W X !a1
+(a0 -> G(F a0 | !a1)) W X !a1
+a0 | X !a1
+(a0 -> G(a1 W F G F a0)) W X !a1
+(a1 & a0 -> G(a0 W F a0)) W X !a1
+(a0 -> G(F a0 | !a1)) W X(!a1 & !a0)
+(a0 -> G(a1 W F G(F a0 | !a1))) W X !a1
+(a0 -> G(a1 W (F G F a0 | !a0))) W X !a1
+(a0 -> G(a1 W F G F(F a0 | !a1))) W X !a1
+(a0 | a1 -> G(a1 W F G(F a0 | !a1))) W X !a1
+(a0 -> F !a0) W X !a1
+(a1 -> F(a0 -> !a0)) W X !a1
+F !(X G !F !a0 U (G !a1 & a0))
+F !(X G !F !a0 U (G(a1 | !a0) & a1))
+(a1 & a0 -> G F(a0 | !a1)) W X(a1 -> !a1)
+# ltlfilt -F - -r
+(p_c0_t9 R (p_c1_t4 | !(p_c0_t9 | p_c1_t3))) U X(G p_c0_t9 -> p_c1_t4)
+X !p_c1_t4 | p_c1_t4 R ((p_c1_t4 | !(p_c0_t9 | p_c1_t3) | p_c1_t3) & p_c1_t4)
+((p_c0_t9 | p_c1_t3) R (p_c1_t4 | !(p_c0_t9 | p_c1_t3))) U X(G p_c0_t9 -> p_c1_t4)
+X !(p_c0_t9 | p_c1_t4) | p_c0_t9 R (!(p_c0_t9 | p_c1_t3) | p_c1_t3)
+((p_c0_t9 | p_c1_t3) R !(p_c0_t9 | p_c1_t3)) U X(G p_c0_t9 -> p_c1_t4)
+X(G p_c1_t3 & !p_c1_t4 -> p_c0_t9 & p_c1_t4)
+(p_c0_t9 R p_c1_t4) U X !(p_c1_t3 & !p_c1_t4)
+X(G((!p_c1_t4 -> p_c0_t9) | p_c1_t3) -> !p_c1_t4)
+((p_c0_t9 | p_c1_t3) R !(p_c0_t9 | p_c1_t3)) U (X(G p_c0_t9 -> p_c1_t4) | p_c0_t9)
+((p_c1_t4 & !p_c0_t9 | p_c0_t9) R p_c1_t4) U X !p_c1_t3
+X(G p_c1_t4 -> p_c1_t4 & p_c0_t9)
+(p_c0_t9 R p_c1_t4) U X !p_c1_t3
+X(G(!p_c1_t3 & p_c0_t9) -> p_c1_t4)
+X(G p_c0_t9 & !p_c1_t4 -> p_c1_t3)
+X !(p_c1_t4 & !p_c1_t3) | p_c1_t4
+X !G(!p_c1_t3 & p_c0_t9)
+F(X(p_c0_t9 R G(F p_c0_t9 | p_c1_t4)) -> p_c0_t9)
+# ltlfilt -F - -r
+G((a0 U (a1 | G F X G a1)) U X X a2 | !a1)
+G((a0 U (a1 | G F X G a1)) U X X a2 & !a2 & a1 | !a1)
+G((a0 U (a1 | G F X G a1)) W G X a2 | !a0)
+G((a0 U (a1 | G F X G a1)) U X(X a2 | !a0))
+G((a0 U (a1 | G F X G a1)) U (G X a2 | !a0))
+G(G F X G a1 U X X a2 | !a0)
+G(G F X G a1 U X X a2 | !a1)
+G(F(X X a2 & G F X G a1) | !a0)
+G((a0 U (a1 | G F X G a1)) W G X(a2 | a0) | !a0)
+G((a1 | G F X G a1) U X(X a2 & a1) | !a1)
+G(G(F X G a1 | (!a2 | a1)) U X X a2 | !a0)
+G((a1 | G F X G a1) U (X(X a2 & a1) & a2) | !a1)
+# ltlfilt -F - -r
+G(p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(p_c4_t2 | p_c4_t13 | F !p_c2_t5))
+G(p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(p_c4_t2 | p_c4_t13 | G F !p_c2_t5))
+p_c4_t2 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(p_c4_t2 | p_c4_t13 | G F !p_c2_t5))
+((p_c4_t2 | p_c4_t13) & !p_c2_t5) R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G F !p_c2_t5)
+(p_c4_t2 | p_c4_t13) R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G F !p_c2_t5 & !p_c2_t5)
+p_c4_t13 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G F !p_c2_t5)
+(p_c4_t13 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G !p_c2_t5)) W G(p_c4_t2 & (p_c4_t13 | p_c2_t5) | F !p_c4_t13)
+(p_c4_t2 | p_c4_t13) R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G F !(p_c2_t5 | p_c4_t2))
+(p_c4_t2 | p_c4_t13 & p_c4_t16) R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G F !p_c2_t5)
+(p_c4_t2 & !p_c4_t16 | p_c4_t13) R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(F !p_c2_t5 | G !p_c2_t5))
+p_c4_t13 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | !p_c4_t16 | G !p_c2_t5) | p_c4_t2 R (p_c4_t2 | p_c4_t13 | G F !p_c2_t5)
+p_c4_t2 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G F !(p_c2_t5 | p_c4_t2))
+p_c4_t2 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(F !(p_c2_t5 | p_c4_t2) W G(!p_c2_t5 & !p_c4_t2)) & !p_c2_t5)
+# ltlfilt -F - -r
+(p_c0_t9 R (p_c1_t4 | !(p_c0_t9 | p_c1_t3))) U X(G p_c0_t9 -> p_c1_t4)
+X !p_c1_t4 | p_c1_t4 R ((p_c1_t4 | !(p_c0_t9 | p_c1_t3) | p_c1_t3) & p_c1_t4)
+((p_c0_t9 | p_c1_t3) R (p_c1_t4 | !(p_c0_t9 | p_c1_t3))) U X(G p_c0_t9 -> p_c1_t4)
+X !(p_c0_t9 | p_c1_t4) | p_c0_t9 R (!(p_c0_t9 | p_c1_t3) | p_c1_t3)
+((p_c0_t9 | p_c1_t3) R !(p_c0_t9 | p_c1_t3)) U X(G p_c0_t9 -> p_c1_t4)
+X(G p_c1_t3 & !p_c1_t4 -> p_c0_t9 & p_c1_t4)
+(p_c0_t9 R p_c1_t4) U X !(p_c1_t3 & !p_c1_t4)
+X(G((!p_c1_t4 -> p_c0_t9) | p_c1_t3) -> !p_c1_t4)
+((p_c0_t9 | p_c1_t3) R !(p_c0_t9 | p_c1_t3)) U (X(G p_c0_t9 -> p_c1_t4) | p_c0_t9)
+((p_c1_t4 & !p_c0_t9 | p_c0_t9) R p_c1_t4) U X !p_c1_t3
+X(G p_c1_t4 -> p_c1_t4 & p_c0_t9)
+(p_c0_t9 R p_c1_t4) U X !p_c1_t3
+X(G(!p_c1_t3 & p_c0_t9) -> p_c1_t4)
+X(G p_c0_t9 & !p_c1_t4 -> p_c1_t3)
+X !((p_c1_t4 | p_c0_t9 | p_c1_t3) & !(p_c1_t3 & p_c1_t4)) | p_c1_t4
+X !G(!p_c1_t3 & p_c0_t9)
+F(X(p_c0_t9 R G(F p_c0_t9 | p_c1_t4)) -> p_c0_t9)
+# ltlfilt -F - -r
+!((X G a0 U G a2 | a0) & (!a1 | !a0))
+!((X G F a0 & !a2) U X G a0) & !a1
+!((X G a0 | a2) U (G a2 & !(a1 & a0)))
+!((X G a0 | a2) U (G a2 & (!a1 | !a0))) | a0 & a2
+!(X(X G a0 & !a0 & (a1 | a2)) W G a2)
+!(X G a0 U G a2)
+!(X(G a0 & a1) W G a2)
+# ltlfilt -F - -r
+X(p_someoneincs -> G F p_someoneincs)
+X !p_someoneincs
+X F !p_someoneincs
+G F !p_someoneincs
+X X F !p_someoneincs
+G F !p_someoneincs | p_someoneincs
+# ltlfilt -F - -r
+G F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & !p_c0_t3)
+G F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | G(F p_c1_t4 & p_c0_t3) & p_c1_t4))
+G(F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & !p_c0_t3) | p_c0_t3)
+G F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & ((!p_c0_t3 | G F p_c1_t4) & !p_c0_t3 | p_c0_t6))
+G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & (!p_c0_t3 | G F p_c1_t4))
+G(F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | p_c1_t6)) | !p_c0_t9)
+G(F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & (!p_c0_t3 | G F p_c1_t4)) | !(p_c0_t9 | p_c0_t6) & p_c1_t4)
+G((p_c1_t6 -> !p_c1_t6 & p_c1_t4) U (p_c0_t6 | !p_c0_t9))
+G(!p_c1_t6 U (p_c0_t6 | !p_c0_t9)) & (!(p_c1_t6 & p_c1_t4 & !p_c0_t3) | !p_c1_t4) U !p_c0_t9
+# ltlfilt -F - -r
+(p_c3_t8__c2_t6 & p_c0_t8) R (!p_c0_t3 | p_c3_t8__c2_t6 | !p_c0_t3 R (p_c0_t8 | !p_c0_t9))
+(p_c3_t8__c2_t6 & p_c0_t8) R (!p_c0_t3 | p_c3_t8__c2_t6 | !p_c0_t3 R (p_c0_t8 | !p_c0_t9)) | p_c0_t3
+p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R (p_c0_t8 | !p_c0_t9))
+G(!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 | !p_c0_t9))
+p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R !p_c0_t9)
+p_c3_t8__c2_t6 R (!(p_c0_t3 & !p_c3_t8__c2_t6) | p_c0_t8 | !p_c0_t3 R (p_c0_t8 | !p_c0_t9))
+G(!p_c0_t3 | p_c3_t8__c2_t6 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R !p_c0_t9)
+(!p_c0_t9 <-> p_c3_t8__c2_t6) R (!p_c0_t3 & !p_c0_t8 | p_c3_t8__c2_t6 | p_c0_t3 R (p_c0_t8 | !p_c0_t9))
+p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | p_c0_t8 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R (p_c0_t8 | !p_c0_t9)) & !p_c0_t9
+p_c3_t8__c2_t6 R (!p_c0_t3 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 | !p_c0_t9))
+p_c0_t9 R (!(p_c0_t3 & !p_c3_t8__c2_t6) | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 | !p_c0_t9))
+# ltlfilt -F - -r
+p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 | !p_c0_t9))
+(p_c3_t8__c2_t6 & p_c0_t8) R (!p_c0_t3 | p_c3_t8__c2_t6 | !p_c0_t3 R (p_c0_t8 | !p_c0_t9))
+(p_c3_t8__c2_t6 & p_c0_t8) R (!p_c0_t3 | p_c3_t8__c2_t6 | !p_c0_t3 R (p_c0_t8 | !p_c0_t9)) | p_c0_t3
+G(!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 | !p_c0_t9))
+p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R !p_c0_t9)
+p_c3_t8__c2_t6 R (!(p_c0_t3 & !p_c3_t8__c2_t6) | p_c0_t8 | !p_c0_t3 R (p_c0_t8 | !p_c0_t9))
+p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 | !p_c0_t9)) & !p_c0_t9
+G(!p_c0_t3 | p_c3_t8__c2_t6 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R !p_c0_t9)
+(!p_c0_t9 <-> p_c3_t8__c2_t6) R (!p_c0_t3 & !p_c0_t8 | p_c3_t8__c2_t6 | p_c0_t3 R (p_c0_t8 | !p_c0_t9))
+p_c3_t8__c2_t6 R (!p_c0_t3 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 | !p_c0_t9))
+p_c0_t9 R (!(p_c0_t3 & !p_c3_t8__c2_t6) | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 | !p_c0_t9))
+# ltlfilt -F - -r
+(a0 -> G a1) U X !a1
+G F(G F a0 & !a1) U X !a1
+(a0 -> G(F a0 | !a1)) U X !a1
+a0 | X !a1
+(a1 & a0 -> G(a0 W F a0)) U X !a1
+(a0 -> G F(G F a0 & !a1)) U X !a1
+(a0 -> G(F a0 | !a1)) W X(!a1 & !a0)
+G F G F((F a0 | !a1) & !a1) U X !a1
+(a0 -> G(a1 W (F G F a0 | !a0))) U X !a1
+(a0 -> G(a1 W F G(F a0 | !a1))) W X !a1
+(a0 -> G F(G(F a0 | !a1) & !a1)) U X !a1
+(a0 | a1 -> G(a1 W F G(F a0 | !a1))) U X !a1
+(a0 -> F !a0) U X !a1
+(a1 -> F(a0 -> !a0)) U X !a1
+F !(X G !F !a0 U (G !a1 & a0))
+F !((X G !F !(a0 | a1) | a0) U (G(a1 | !a0) & a1) | a1)
+# ltlfilt -F - -r
+G F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | G F p_c1_t4))
+G F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & !p_c0_t3)
+G(F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & !p_c0_t3) | p_c0_t3)
+G F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & ((!p_c0_t3 | G F p_c1_t4) & !p_c0_t3 | p_c0_t6))
+G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | G F p_c1_t4))
+G(F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | G F p_c1_t4)) | !p_c0_t9)
+G(F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | p_c1_t6)) | !p_c0_t9)
+G((p_c1_t6 -> !p_c1_t6 & p_c1_t4) U (p_c0_t6 | !p_c0_t9))
+G(!p_c1_t6 U (p_c0_t6 | !p_c0_t9)) & (!(p_c1_t6 & p_c1_t4 & !p_c0_t3) | !p_c1_t4) U !p_c0_t9
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G F((!p_c0_t9 | !p_c1_t6 U p_c0_t6) & ((!(p_c0_t3 | p_c1_t4) | G F p_c1_t4) & !p_c0_t3 & !p_c1_t4))) & !(G(F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | p_c1_t6)) | !p_c0_t9 & !p_c1_t4))
+(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & !p_c0_t3)) & !(G(F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | p_c1_t6)) | !p_c0_t9 & !p_c1_t4))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G F !((!p_a21_SIGVTALRM | p_a23_SIGTTIN) & p_a23_SIGTTIN R ((p_a21_SIGVTALRM | p_a2_SIGSTOP) & (!p_a21_SIGVTALRM | p_a23_SIGTTIN | !p_a2_SIGSTOP | p_a3_SIGTTIN)) | p_a2_SIGSTOP)) & !(G F(!((!p_a21_SIGVTALRM | p_a23_SIGTTIN) & p_a23_SIGTTIN R ((p_a21_SIGVTALRM | p_a2_SIGSTOP) & (!p_a21_SIGVTALRM | p_a23_SIGTTIN | !p_a2_SIGSTOP | p_a3_SIGTTIN))) & !p_a2_SIGSTOP))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G F(!p_a2_SIGSTOP & !p_a23_SIGTTIN | !((!p_a21_SIGVTALRM | p_a23_SIGTTIN) & ((p_a21_SIGVTALRM | p_a2_SIGSTOP) & (!p_a21_SIGVTALRM | p_a23_SIGTTIN | p_a3_SIGTTIN)) | !(p_a21_SIGVTALRM & p_a23_SIGTTIN)))) & !(G F(!p_a2_SIGSTOP & !p_a23_SIGTTIN | !((!p_a21_SIGVTALRM | p_a23_SIGTTIN) & ((p_a21_SIGVTALRM | p_a2_SIGSTOP) & (!p_a21_SIGVTALRM | p_a23_SIGTTIN | p_a3_SIGTTIN | p_a21_SIGVTALRM)) | !p_a21_SIGVTALRM)))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G !(a1 | a0)) & !(G((a0 U (a1 | G F X(G a1 & a2)) & a1) W (X X a2 & X G a1) | !a1))
+(G((a0 U (a1 | G F X G a1)) U (X X a2 & X G a1) | !a1) & a2) & !(G((a0 U (a1 | G F X(G a1 & a2)) & a1) W (X X a2 & X G a1) | !a1))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G F((!p_c1_t4 | !p_c1_t6 U p_c0_t6) & ((!p_c0_t3 | G F p_c1_t4) & !p_c0_t9))) & !(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & (!p_c0_t3 | G F p_c1_t4 & p_c0_t3)))
+(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c1_t6) & (!p_c0_t3 | G F p_c1_t4))) & !(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & (!p_c0_t3 | G F p_c1_t4 & p_c0_t3)))
+(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & !p_c0_t3)) & !(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & (!p_c0_t3 | G F p_c1_t4 & p_c0_t3)))
+(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6 & p_c0_t3) & (!p_c0_t3 | G F p_c1_t4))) & !(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & (!p_c0_t3 | G F p_c1_t4 & p_c0_t3)))
+(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6 & p_c0_t9) & (!p_c0_t3 | G F p_c1_t4))) & !(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & (!p_c0_t3 | G F p_c1_t4 & p_c0_t3)))
+(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6 & p_c1_t4) & (!p_c0_t3 | G F p_c1_t4))) & !(G F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6 & p_c0_t6) & (!p_c0_t3 | G F p_c1_t4 & p_c0_t3)))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(!(X((X G a0 & !a0 | a0) & (a1 | a2)) W G a2)) & !(!(X(G a0 | a0) U G a2))
+(!(X(X G a0 & !a0 & (a1 | a2) | a0) W G a2)) & !(!(X(G a0 | a0) U G a2))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G !(a1 | a0)) & !(G(G(a0 U (a1 & a2 | G F X G a1)) | !a0))
+(G(F X G a1 U (X X a2 & X G a1) | !(a1 | a0)) & X a2) & !(G(G(a0 U (a1 & a2 | G F X G a1)) | !a0))
+(G(G F(X G a1 & a2) U (X X a2 & G a1) | !a0) & a2) & !(G(G(a0 U (a1 & a2 | G F X G a1)) | !a0))
+(G((a0 U (a1 | G F X G a1)) U (X X a2 & X G a1) | !(a1 | a0)) & a2) & !(G(G(a0 U (a1 & a2 | G F X G a1)) | !a0))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+((p_c4_t2 | p_c4_t13) R G F !(p_c2_t5 | p_c4_t2)) & !(p_c4_t2 R G F !(p_c2_t5 | p_c4_t2))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R ((p_c0_t8 | !p_c0_t9) & !p_c0_t8))) & !(((p_c0_t8 | p_c0_t9) R (p_c0_t8 | !p_c0_t9)) W (p_c3_t8__c2_t6 R (!p_c0_t3 | (p_c3_t8__c2_t6 | !p_c0_t9))))
+(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R ((p_c0_t8 | !p_c0_t9) & !p_c0_t8))) & !(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R !p_c0_t9))
+(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R ((p_c0_t8 | !p_c0_t9) & !p_c0_t8))) & !((p_c3_t8__c2_t6 <-> !p_c0_t3) R (!p_c0_t3 | p_c3_t8__c2_t6 | p_c0_t8 | (p_c0_t8 | !p_c0_t3) R (p_c0_t8 -> p_c0_t9 | !p_c0_t8)))
+(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R ((p_c0_t8 | !p_c0_t9) & !p_c0_t8))) & !(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | G(p_c0_t8 | !(p_c0_t9 & p_c3_t8__c2_t6))))
+(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R ((p_c0_t8 | !p_c0_t9) & !p_c0_t8))) & !(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R (p_c0_t8 | !p_c0_t9) & !p_c0_t8))
+(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | (p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) R ((p_c0_t8 | !p_c0_t9) & !p_c0_t8))) & !(p_c3_t8__c2_t6 R (!p_c0_t3 | p_c3_t8__c2_t6 | ((p_c0_t8 | !(p_c0_t3 | p_c3_t8__c2_t6)) & !p_c0_t8) R (p_c0_t8 | !p_c0_t9)))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G !(a1 | a0)) & !(G((a0 U (a1 | G F(X G a1 & a0))) U X(X a2 | !(a0 | a1))))
+(G(F X G a1 U (X X a2 & X G a1) | !(a1 | a0)) & X a2) & !(G((a0 U (a1 | G F(X G a1 & a0))) U X(X a2 | !(a0 | a1))))
+(G((a0 U (a1 | G F X G a1)) U X(X a2 | !(a0 | a1))) & a2) & !(G((a0 U (a1 | G F(X G a1 & a0))) U X(X a2 | !(a0 | a1))))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G !(a1 | a0)) & !(G((a0 U (a1 | G F(X(G a1 & a2) & !a1))) W (X X a2 & X G a1 & a0) | !a1))
+# ltlfilt -F - -r2 --ap=0 --format=%L,%f
+(G(F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U p_c0_t6) & (!p_c0_t3 | p_c1_t6)) & !p_c0_t6 | !p_c0_t9)) & !(G(F((!p_c0_t9 & !p_c1_t4 | !p_c1_t6 U (p_c0_t6 & !p_c0_t9)) & (!p_c0_t3 | p_c1_t6)) | !p_c0_t9))
+# ltlfilt -F - -v --satisfiable --format=%L
+(!p_c0_t3 & !p_c0_t6 & !p_c0_t9 & !p_c1_t4 & !p_c1_t6) & !(G(((p_c1_t6 -> !p_c1_t6) | !p_c0_t9 | p_c1_t4) U (p_c0_t6 | p_c0_t3 | !p_c0_t9 & !p_c1_t6)))
+(G(!p_c1_t6 U !p_c0_t6 & (!p_c0_t3 | F !p_c1_t4))) & !(G((p_c0_t9 | (p_c1_t6 <-> !p_c0_t6) U (p_c0_t6 -> p_c0_t9)) & (p_c0_t3 | F(p_c1_t4 -> !p_c0_t3) | !p_c0_t9)))
+(G(!p_c1_t6 U !p_c0_t9) & (!p_c0_t6 | !p_c1_t4)) & !(G((!(p_c1_t6 & p_c1_t4) & p_c0_t9) U !p_c0_t9 | p_c0_t6))
+# ltlfilt -F - -v --satisfiable --format=%L
+(!p_c2_t5 & !p_c4_t13 & !p_c4_t16 & !p_c4_t2) & !(p_c4_t2 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(p_c4_t2 | p_c4_t13 | G F(!p_c2_t5 & !p_c4_t16))))
+(G(p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(p_c4_t2 | p_c4_t13 | G F(!p_c2_t5 & !p_c4_t16)))) & !(p_c4_t2 R (p_c4_t2 | p_c4_t13 | !p_c4_t16 | G(p_c4_t2 | p_c4_t13 | G F(!p_c2_t5 & !p_c4_t16))))
+# ltlfilt -F - -v --satisfiable --format=%L
+(G F((!p_a2_SIGSTOP & !p_a23_SIGTTIN | !((!p_a21_SIGVTALRM | p_a23_SIGTTIN) & ((p_a21_SIGVTALRM | p_a2_SIGSTOP) & (!p_a21_SIGVTALRM | p_a23_SIGTTIN | p_a3_SIGTTIN)) | !p_a21_SIGVTALRM)) & !p_a21_SIGVTALRM)) & !(p_a23_SIGTTIN R (G(F((p_a21_SIGVTALRM | !p_a23_SIGTTIN | p_a2_SIGSTOP) & !p_a21_SIGVTALRM) | !p_a23_SIGTTIN & !p_a2_SIGSTOP) | !(p_a3_SIGTTIN | !p_a21_SIGVTALRM)) | p_a21_SIGVTALRM)
+# ltlfilt -F - -v --satisfiable --format=%L
+(x0 & !x1 | x0 & x1) & !(G x0)
+(x0 & !x1 | x0 & x1) & !(G((x1 | x0) & x0))
+(x0 & !x1 | x0 & x1) & !(G !x0 | x0)
+(x0 & !x1 | x0 & x1) & !(x0)
+(x0 & !x1 | x0 & x1) & !(G x0 & x0)
+# ltlfilt -F - -v --satisfiable --format=%L
+(!p_someoneincs) & !(F p_someoneincs)
+(!p_someoneincs) & !(F X F p_someoneincs)
+(!p_someoneincs) & !(X F !p_someoneincs)
+(!p_someoneincs) & !(F X p_someoneincs | p_someoneincs)
+(!p_someoneincs) & !(F !p_someoneincs)
+(!p_someoneincs) & !(F p_someoneincs & !p_someoneincs)
+(!p_someoneincs) & !(F X p_someoneincs)
+(!p_someoneincs) & !(G F !p_someoneincs)
+# ltlfilt -F - -v --satisfiable --format=%L
+(!a0 & !a1 & !a2) & !(!(X(X G a0 & !a0 & (a1 | a2)) W G a2) & !a1)
+(!(!F !a0 | (F G a1 | (a2 | a1)))) & !(!(X(X G a0 & !a0 & (a1 | a2)) W G a2) & !a1)
+(!((X G a0 U G a2 | a0) & !a1 | a1)) & !(!(X(X G a0 & !a0 & (a1 | a2)) W G a2) & !a1)
+(!((X G F a0 & !a2) U X G a0 | a2) & !a1) & !(!(X(X G a0 & !a0 & (a1 | a2)) W G a2) & !a1)
+# ltlfilt -F - -v --satisfiable --format=%L
+((a0 -> G a1) U X !a1 & !a1) & !((a0 -> G F(G F a0 & !a1)) U X !a1 & !a1)
+(G F(G F a0 & !a1) U X !a1 & !a1) & !((a0 -> G F(G F a0 & !a1)) U X !a1 & !a1)
+# ltlfilt -F - -v --satisfiable --format=%L
+(p_c2_t5 R F X !X p_c2_t5) & !((p_c4_t2 | p_c4_t13) R (!(p_c4_t16 -> !p_c4_t2) | G F !p_c2_t5))
+# ltlfilt -F - -v --satisfiable --format=%L
+(G F !(X G !F a0 U G a1) & (a1 -> F(a0 -> !a0)) W X !a1) & !((a1 -> F(a0 -> !(a0 | a1))) U X !a1)
+((a1 -> F(a0 -> !a0)) U X !a1) & !((a1 -> F(a0 -> !(a0 | a1))) U X !a1)
+(G F !(X G !F a0 U G a1) & (a1 -> F(a0 -> !a0)) W X !a1) & !((a1 -> F(a0 -> !a0 & a1)) U X !a1)
+((a1 -> F(a0 -> !a0)) U X !a1) & !((a1 -> F(a0 -> !a0 & a1)) U X !a1)
+(G F !(X G !F a0 U G a1) & (a1 -> F(a0 -> !a0)) W X !a1) & !((a1 -> F(a0 | a1 -> !a0)) U X !a1)
+((a1 -> F(a0 -> !a0)) U X !a1) & !((a1 -> F(a0 | a1 -> !a0)) U X !a1)
+(G F !(X G !F a0 U G a1) & (a1 -> F(a0 -> !a0)) W X !a1) & !((a1 -> F(a0 -> !a0) & a0) U X !a1)
+((a1 -> F(a0 -> !a0)) U X !a1) & !((a1 -> F(a0 -> !a0) & a0) U X !a1)
+(G F !(X G !F a0 U G a1) & (a1 -> F(a0 -> !a0)) W X !a1) & !((a1 -> F(a0 -> !a0) & a1) U X !a1)
+((a1 -> F(a0 -> !a0)) U X !a1) & !((a1 -> F(a0 -> !a0) & a1) U X !a1)
+(G F !(X G !F a0 U G a1) & (a1 -> F(a0 -> !a0)) W X !a1) & !((a1 | a0 -> F(a0 -> !a0)) U X !a1)
+((a1 -> F(a0 -> !a0)) U X !a1) & !((a1 | a0 -> F(a0 -> !a0)) U X !a1)
+(G F !(X G !F a0 U G a1) & (a1 -> F(a0 -> !a0)) W X !a1) & !((a1 -> F(a0 -> !a0)) U X !a1 & !a0)
+((a1 -> F(a0 -> !a0)) U X !a1) & !((a1 -> F(a0 -> !a0)) U X !a1 & !a0)
+(G F !(X G !F a0 U G a1) & (a1 -> F(a0 -> !a0)) W X !a1) & !((a1 -> F(a0 -> !a0)) U X !a1 & !a1)
+((a1 -> F(a0 -> !a0)) U X !a1) & !((a1 -> F(a0 -> !a0)) U X !a1 & !a1)
+# ltlfilt -F - -v --satisfiable --format=%L
+(!a0 & !a1 & a2) & !(G((!a0 U (!a1 | G F X G a2)) U X X !a2 | !a1))
+(!a0 & !a1 & a2) & !(G((G F X G a1 & a1) U X X a2 | !a1))
+(!a0 & !a1 & a2) & !(G((G(F X G a1 | !a2) & !a0) U X X a2 | !a0))
+(!a0 & !a1 & a2) & !(F((a0 U a1) U X F a2))
+(!a0 & !a1 & a2) & !(G((a1 U (a2 | G F X G !a1)) W X X a0))
+(!a0 & !a1 & a2) & !(G(G F X(G a1 & !a2) U X X a2 | !a0))
+(!a0 & !a1 & a2) & !(G((a0 U a1) U X(X a2 | !a0)))
+(!a0 & !a1 & a2) & !(G((a0 U (a1 | G F X G a1)) U (G X a2 | (!a0 | a2))))
+(!a0 & !a1 & a2) & !(G(G(F(X G a1 & !a1) & !a1 | a1) U X X a2 | !a0))
+(!a0 & !a1 & a2) & !(G(G(F X G a1 | (!a2 | a1)) U X X(a2 | a0) | !a0))
+(!a0 & !a1 & a2) & !(G(G(F(F G a1 & !a1) | (!a2 | a1)) U X X a2 | !a0))
+(!a0 & !a1 & a2) & !(G(((a1 & a0) U (a2 | G F X G(!a0 | a1))) W G X a0) | X(a0 & a2))
+(!a0 & !a1 & a2) & !(G((a1 U (a2 | G F X G a0)) U X(X a0 | (!a0 | a1))))
+(!a0 & !a1 & a2) & !(G(((a1 -> a2) | G F X G !a1) W X X a0))
+(!a0 & !a1 & a2) & !(G((a0 U (a1 | G F X G a1) | !a1) W G(X a2 | !a1) | !a0))
+(!a0 & !a1 & a2) & !(G !a1)
+(!a0 & !a1 & a2) & !(G(X X(a2 & !a0) | !a1))
+# ltlfilt -F - -v --satisfiable --format=%L
+(!p_a21_SIGVTALRM & !p_a23_SIGTTIN & !p_a2_SIGSTOP & !p_a3_SIGTTIN) & !(G(p_a2_SIGSTOP | p_a21_SIGVTALRM | !(p_a3_SIGTTIN & !p_a2_SIGSTOP & (p_a3_SIGTTIN U p_a2_SIGSTOP | p_a23_SIGTTIN))) & !p_a21_SIGVTALRM)
+# ltlfilt -F - -v --satisfiable --format=%L
+(G F p_someoneincs & !G X p_someoneincs) & !(!G(X p_someoneincs | p_someoneincs))
+(!G X p_someoneincs) & !(!G(X p_someoneincs | p_someoneincs))
+(G F p_someoneincs & !G X p_someoneincs) & !(!(G X p_someoneincs | p_someoneincs))
+(!G X p_someoneincs) & !(!(G X p_someoneincs | p_someoneincs))

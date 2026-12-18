@@ -19,6 +19,8 @@ use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::forkserver;
+
 /// Resource limits for one child.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -31,6 +33,15 @@ pub struct Limits {
     /// [`run`] polls the physical footprint of the child's process group and
     /// kills the group with `SIGKILL` once the sum exceeds this.
     pub memory_bytes: u64,
+}
+
+impl Limits {
+    /// `RLIMIT_CPU` for the child. It has whole-second resolution; the
+    /// wall-clock timeout is the real bound and the CPU limit only a
+    /// backstop if this process dies.
+    pub(super) fn cpu_secs(self) -> u64 {
+        self.timeout.as_secs() + 1
+    }
 }
 
 /// What a child that exited by itself wrote.
@@ -74,6 +85,28 @@ impl std::error::Error for RunError {}
 
 /// The process groups of the children now running.
 static GROUPS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+/// Starts `command`, which must lead a process group of its own, and lists
+/// the group for [`on_sigterm`] to kill.
+pub(super) fn spawn_listed(command: &mut Command) -> io::Result<Child> {
+    // Locked over the spawn, so that `on_sigterm` misses no child.
+    let mut groups = GROUPS.lock().expect("the group list");
+    let child = command.spawn()?;
+    groups.push(child.id() as libc::pid_t);
+    Ok(child)
+}
+
+/// Lists a group that [`unlist`] took off, before it runs a call again.
+pub(super) fn list(group: libc::pid_t) {
+    GROUPS.lock().expect("the group list").push(group);
+}
+
+/// Takes `group` off the list once its call is over. It never returns after
+/// [`on_sigterm`] has killed the group.
+pub(super) fn unlist(group: libc::pid_t) {
+    let mut groups = GROUPS.lock().expect("the group list");
+    groups.retain(|&g| g != group);
+}
 
 /// The time of [`set_cutoff`].
 static CUTOFF: Mutex<Option<Instant>> = Mutex::new(None);
@@ -145,7 +178,7 @@ fn sigterm() -> libc::sigset_t {
 }
 
 /// Blocks or unblocks SIGTERM in this thread. It is async-signal-safe.
-fn set_sigterm(how: libc::c_int) {
+pub(super) fn set_sigterm(how: libc::c_int) {
     // SAFETY: the set is valid for the call, and the old mask is not asked
     // for.
     unsafe {
@@ -154,6 +187,9 @@ fn set_sigterm(how: libc::c_int) {
 }
 
 /// Runs `command` with `stdin` as its standard input under `limits`.
+///
+/// A Spot tool with a fork server beside it runs there instead of as an exec
+/// (`oracle::forkserver`), under the same limits and with the same output.
 ///
 /// Whatever the outcome, every process left in the child's group is killed
 /// before this returns.
@@ -166,9 +202,18 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
     if cutoff.is_some_and(|at| Instant::now() >= at) {
         return Err(cut());
     }
-    // RLIMIT_CPU has whole-second resolution; the wall-clock timeout is the
-    // real bound and the CPU limit only a backstop if this process dies.
-    let cpu_secs = limits.timeout.as_secs() + 1;
+    let timeout = Instant::now() + limits.timeout;
+    let end = cutoff.map_or(timeout, |at| at.min(timeout));
+    let over = || match end < timeout {
+        true => cut(),
+        false => RunError::TimedOut(limits.timeout),
+    };
+    match forkserver::run(command, stdin, limits, end) {
+        Some(Err(RunError::TimedOut(_))) => return Err(over()),
+        Some(served) => return served,
+        None => {}
+    }
+    let cpu_secs = limits.cpu_secs();
     #[cfg(target_os = "linux")]
     let memory = limits.memory_bytes;
     // SAFETY: the closure runs between fork and exec and calls only
@@ -197,13 +242,9 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Locked over the spawn, so that `on_sigterm` misses no child.
-    let mut groups = GROUPS.lock().expect("the group list");
-    let mut child = command.spawn().map_err(RunError::Spawn)?;
+    let mut child = spawn_listed(command).map_err(RunError::Spawn)?;
     // The child is its own session leader, so its pid is its group id.
     let group = child.id() as libc::pid_t;
-    groups.push(group);
-    drop(groups);
 
     let mut input = child.stdin.take().expect("stdin is piped");
     let text = stdin.to_owned();
@@ -213,8 +254,6 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
     let stdout = reader(child.stdout.take().expect("stdout is piped"));
     let stderr = reader(child.stderr.take().expect("stderr is piped"));
 
-    let timeout = Instant::now() + limits.timeout;
-    let end = cutoff.map_or(timeout, |at| at.min(timeout));
     let status = wait(&mut child, group, limits, end);
     // SAFETY: killpg has no memory-safety preconditions. ESRCH (no process
     // left in the group) is the common case and is ignored.
@@ -224,17 +263,12 @@ pub fn run(command: &mut Command, stdin: &str, limits: Limits) -> Result<Output,
     if status.is_none() {
         let _ = child.wait();
     }
-    let mut groups = GROUPS.lock().expect("the group list");
-    groups.retain(|&g| g != group);
-    drop(groups);
+    unlist(group);
     let _ = writer.join();
     let stdout = stdout.join().expect("reader thread");
     let stderr = stderr.join().expect("reader thread");
 
-    let status = status.ok_or_else(|| match end < timeout {
-        true => cut(),
-        false => RunError::TimedOut(limits.timeout),
-    })?;
+    let status = status.ok_or_else(over)?;
     if let Some(signal) = status.signal() {
         return Err(RunError::Signalled(signal));
     }

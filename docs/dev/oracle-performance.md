@@ -147,7 +147,7 @@ Overall, on problem104 the two cheap tiers answered 635 of 704 candidates (90.2%
 
 ## Persistent processes, parallelism and resource limits
 
-Fixed per-process costs: a Spot CLI call costs 13–14 ms before it does any work, nuXmv 30–33 ms, and a SPIN query 350–970 ms of compile. The oracle should therefore (a) do the lasso and fingerprint tiers in process, (b) send implication queries in batches, one `ltlfilt` exec per candidate, or link Spot (C++) through FFI, (c) keep M in memory for the explicit back end, (d) use one long-lived nuXmv session per worker thread, and (e) for SPIN, compile one `pan.c` per generation with at most about 200 claims and run `pan -N` per candidate.
+Fixed per-process costs: a Spot CLI call costs 13–14 ms before it does any work (the fork server below removes most of it), nuXmv 30–33 ms, and a SPIN query 350–970 ms of compile. The oracle should therefore (a) do the lasso and fingerprint tiers in process, (b) send implication queries in batches, one `ltlfilt` exec per candidate, or link Spot (C++) through FFI, (c) keep M in memory for the explicit back end, (d) use one long-lived nuXmv session per worker thread, and (e) for SPIN, compile one `pan.c` per generation with at most about 200 claims and run `pan -N` per candidate.
 
 Queries are independent, so they parallelise without coordination. Measured peak RSS per query: `pan` 4.5 MB at `-w18` but 133 MB at the default `-w24`; nuXmv 48 MB on problem104; `autfilt` 24 MB on problem104 and 163 MB on problem105.
 
@@ -159,6 +159,47 @@ These figures are per call, and a SPIN search on problem105 grew to 5.4 GB in 71
 4. Start each child in its own process group (`setsid`), kill the group on timeout, and keep PEREDUR's `PR_SET_PDEATHSIG`, since `pan` and `gcc` spawn their own children. `PR_SET_PDEATHSIG` is Linux-only, so on macOS a child can outlive GAWAIN if GAWAIN dies before it kills the group.
 
 A timed-out or killed query has no verdict. The oracle must not cache it as false, and must not let the GA treat it as true.
+
+### Spot fork server
+
+Where `<tool>-forkserver` sits beside `ltlfilt`, `ltl2tgba`, or `ltlf2dfa` on `PATH`, `process::run` sends the call there in place of an exec. Each binary is Spot's own tool linked with `tools/spot-forkserver.cpp`, which builds BuDDy's node table once and then forks a child per request to run the tool's `main`. The idea comes from PEREDUR's `spot-forkserver`. `flake.nix` builds the three binaries inside the Spot derivation, on Linux only. Elsewhere, and on av2 and av3, the calls are execs as before.
+
+Most Spot calls of a search are small. Thirty logged runs of commit `4ec3b54` (15 instances of the evaluation sets, with and without `--climb on`, seed 1, 30 generations of 40 on models and 30 on trace sets) made between 62 and 2,023 Spot calls each in the 29 that finished within 200 s; the MCC instance Railroad-PT-010 with the climb did not. On the explicit back end, 45% to 95% of the wall time passed with at least one Spot call running. On those instances the climb multiplied the `ltlfilt` calls by 5 to 9. Since then the gate tries words before Spot (commit `6d5e15a`), which more than halved Spot's tier-2 calls with the climb on the two RERS instances below (457 to 192 and 822 to 412).
+
+Replaying the 12,429 distinct calls that took under 200 ms in those runs, through an exec and through a warm server, gave the same exit code, stdout, and stderr on all of them:
+
+| Call | Calls | Exec, median | Server, median |
+|---|---|---|---|
+| `ltlfilt -r2 --ap=0` | 7,792 | 8.73 ms | 1.86 ms |
+| `ltlfilt -v --satisfiable` | 2,751 | 11.45 ms | 4.49 ms |
+| `ltlfilt -r` | 19 | 11.69 ms | 4.86 ms |
+| `ltl2tgba -H` | 794 | 9.58 ms | 3.23 ms |
+| `ltl2tgba -D -H` | 585 | 16.95 ms | 11.28 ms |
+| `ltlf2dfa --mtdfa-dot` | 318 | 12.46 ms | 5.92 ms |
+| `ltlf2dfa -Ht` | 170 | 17.27 ms | 10.25 ms |
+
+Whole runs on commit `6d5e15a`, wall time in seconds, median of three interleaved runs at seed 1 on the shared development box (load average about 12):
+
+| Instance | Exec | Server | Exec, climb | Server, climb |
+|---|---|---|---|---|
+| RERS 2016 102 p2 | 2.49 | 0.89 | 4.91 | 1.19 |
+| RERS 2016 103 p9 | 5.06 | 3.85 | 11.48 | 4.60 |
+| MCC AutoFlight-PT-02a LTLFireability-02 | 17.57 | 18.12 | 22.49 | 21.81 |
+| BEEM peterson.3-4 | 6.30 | 4.90 | 6.51 | 5.14 |
+| flie equal_0039 | 1.53 | 0.70 | 1.65 | 0.76 |
+| ltlf-learning universality3_100_64_42 | 1.07 | 0.35 | 1.21 | 0.35 |
+| Scarlet f_01_nw_100_ml_45_2 | 2.01 | 1.13 | 2.33 | 1.57 |
+
+Every run reported the same repairs and counters as the other runs of its instance and arm. AutoFlight shows no gain, because its time goes to `verifypn` and to a few long `ltl2tgba -D` batches: 99 replays of those batches took 21.5 s as execs and 20.9 s through a server. A faster call can also decide a formula that an exec leaves at its timeout, so a run with Spot calls near a limit can differ between a host with servers and a host without.
+
+A call behaves as an exec does in every other respect:
+
+- **Limits.** The child sets `RLIMIT_AS` and `RLIMIT_CPU` on itself before the tool starts. At the timeout, or at the run's cutoff, the client kills the server's process group, tool included, and the next call starts a new server.
+- **Lifetime.** The server polls its stdin while a tool runs. The kernel closes that pipe however GAWAIN dies, the server then exits, and `PR_SET_PDEATHSIG` kills the tool. An idle server exits at end of input. On SIGTERM a busy server's group is killed with the other children.
+- **History.** The server allocates no heap memory after start-up, so each child starts from the same heap and an answer depends only on its request. PEREDUR needs a second process, the zygote, for this, because its server does allocate.
+- **Failure.** A server that breaks in any other way is killed, the call runs as an exec in the time left, and the run uses execs from then on, with one line on stderr.
+
+PEREDUR links five tools into one server, which needs renamed symbols and a check for clashes between the tools' weak symbols. One binary per tool avoids both. The cost is one idle server per tool and concurrent caller, at 15 MB resident each. The server keeps Spot's own BuDDy settings; PEREDUR's smaller first table was not measured here.
 
 ## Recommended oracle
 
