@@ -45,17 +45,17 @@
 //! `docs/dev/search.md`.
 
 mod ganak;
+mod translate;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ltl::{BinaryOp, CanonicalMemo, Formula, UnaryOp};
-use crate::oracle::hoa::{self, Guard, Marks, Raw};
-use crate::oracle::process::{self, Limits};
+use crate::oracle::hoa::{Guard, Marks, Raw};
+use crate::oracle::process::Limits;
 use crate::oracle::Semantics;
 
 /// The trace length, PEREDUR's `default_model_counting_bound`.
@@ -140,6 +140,15 @@ impl Budget {
     };
 }
 
+/// One count that a call needs.
+struct Need {
+    formula: Formula,
+    universe: usize,
+    /// For a conjunction, its two operands, when the count is of no use
+    /// once either of theirs has failed.
+    operands: Option<[Formula; 2]>,
+}
+
 /// What a [`Counter`] has spent.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Counts {
@@ -153,9 +162,12 @@ pub struct Counts {
     pub formulas: u64,
     /// Ganak execs.
     pub ganak_calls: u64,
-    /// Formulas with no count (a timeout or a tool error). Each candidate
-    /// that needs one scores 0.
+    /// Formulas tried that gave no count (a timeout, a tool error or a
+    /// count past its budget). Each candidate that needs one scores 0.
     pub failures: u64,
+    /// Conjunctions that [`Counter::similarities`] did not count, since an
+    /// operand had failed and the candidate scores 0 whatever they count.
+    pub skipped: u64,
     /// Wall time inside [`Counter::similarities`].
     pub time: Duration,
     /// The part of `time` spent waiting on `ltl2tgba` and Ganak.
@@ -173,6 +185,10 @@ pub struct Counter {
     side: Side,
     objectives: Objectives,
     limits: Limits,
+    /// Whether a batch of translations has failed. The candidates of one
+    /// search are alike, so the later batches would run out too, and their
+    /// formulas go to one exec each at once.
+    batch_failed: bool,
     /// The canonical forms behind the keys of `logs` and `similarities`,
     /// which live for the run, so that keys of related candidates share
     /// subtrees rather than each being a full copy.
@@ -201,6 +217,7 @@ impl Counter {
             side: Side::Accepted,
             objectives: Objectives::Semantic,
             limits,
+            batch_failed: false,
             canonical,
             logs: HashMap::new(),
             similarities: HashMap::new(),
@@ -252,13 +269,11 @@ impl Counter {
             .collect();
         let mut needed = Vec::new();
         for entry in entries.iter().flatten() {
-            if !self.logs.contains_key(entry) && !needed.contains(entry) {
-                needed.push(entry.clone());
-            }
+            self.need(&mut needed, entry, None);
         }
         self.counts.queries += candidates.len() as u64;
         self.counts.hits += (entries.iter())
-            .filter(|e| e.iter().all(|e| !needed.contains(e)))
+            .filter(|e| e.iter().all(|e| self.logs.contains_key(e)))
             .count() as u64;
         self.count_all(needed);
         let scores = entries
@@ -294,9 +309,7 @@ impl Counter {
             .collect();
         let mut needed = Vec::new();
         for entry in &entries {
-            if !self.logs.contains_key(entry) && !needed.contains(entry) {
-                needed.push(entry.clone());
-            }
+            self.need(&mut needed, entry, None);
         }
         self.count_all(needed);
         entries.iter().map(|entry| self.logs[entry]).collect()
@@ -317,8 +330,7 @@ impl Counter {
             .iter()
             .map(|c| c.canonical_shared(&mut self.canonical))
             .collect();
-        // Each formula to count once, with its universe.
-        let mut needed: Vec<(Formula, usize)> = Vec::new();
+        let mut needed = Vec::new();
         for key in &keys {
             self.counts.queries += 1;
             if self.is_phi(key) || self.similarities.contains_key(key) {
@@ -326,11 +338,14 @@ impl Counter {
                 continue;
             }
             let universe = self.universe(key);
-            for formula in self.terms(key) {
-                let entry = (formula, universe);
-                if !self.logs.contains_key(&entry) && !needed.contains(&entry) {
-                    needed.push(entry);
-                }
+            let terms = self.terms(key);
+            let operands = match &terms[..] {
+                [phi, candidate, _] => Some([phi.clone(), candidate.clone()]),
+                _ => None,
+            };
+            for (i, formula) in terms.into_iter().enumerate() {
+                let operands = operands.clone().filter(|_| i == 2);
+                self.need(&mut needed, &(formula, universe), operands);
             }
         }
         self.count_all(needed);
@@ -347,7 +362,7 @@ impl Counter {
                 let logs: Vec<Option<f64>> = self
                     .terms(key)
                     .into_iter()
-                    .map(|f| self.logs[&(f, universe)])
+                    .map(|f| self.logs.get(&(f, universe)).copied().flatten())
                     .collect();
                 let score = match logs[..] {
                     [Some(phi), Some(candidate), Some(shared)] => {
@@ -381,9 +396,7 @@ impl Counter {
             .collect();
         let mut needed = Vec::new();
         for entry in entries.iter().flatten() {
-            if !self.logs.contains_key(entry) && !needed.contains(entry) {
-                needed.push(entry.clone());
-            }
+            self.need(&mut needed, entry, None);
         }
         self.count_all(needed);
         let scores = entries
@@ -425,9 +438,7 @@ impl Counter {
             .collect();
         let mut needed = Vec::new();
         for entry in entries.iter().flatten() {
-            if !self.logs.contains_key(entry) && !needed.contains(entry) {
-                needed.push(entry.clone());
-            }
+            self.need(&mut needed, entry, None);
         }
         self.count_all(needed);
         let drifts = entries
@@ -484,72 +495,104 @@ impl Counter {
         Formula::unary(UnaryOp::Not, formula.clone()).canonical_shared(&mut self.canonical)
     }
 
-    /// Fills `logs` for every entry of `needed`: one translation exec for
-    /// all, and if that fails, one exec per formula.
-    fn count_all(&mut self, needed: Vec<(Formula, usize)>) {
-        if needed.is_empty() {
+    /// Adds the count of `entry` to `needed`, unless it is cached or there
+    /// already. One entry that any caller needs whatever its `operands` give
+    /// is not skipped for them.
+    fn need(
+        &self,
+        needed: &mut Vec<Need>,
+        entry: &(Formula, usize),
+        operands: Option<[Formula; 2]>,
+    ) {
+        if self.logs.contains_key(entry) {
             return;
         }
-        let formulas: Vec<&Formula> = needed.iter().map(|(f, _)| f).collect();
-        let automata = match self.translate(&formulas) {
-            Ok(automata) => automata.into_iter().map(Ok).collect(),
-            Err(_) => formulas
-                .iter()
-                .map(|&f| self.translate(&[f]).map(|mut a| a.remove(0)))
-                .collect::<Vec<_>>(),
-        };
-        for ((formula, universe), automaton) in needed.into_iter().zip(automata) {
-            let log = automaton.ok().and_then(|a| match self.semantics {
-                Semantics::Infinite => self.log_count(&a, universe).ok(),
-                Semantics::Finite => self.log_count_finite(&a, universe).ok(),
-            });
-            if log.is_none() {
-                self.counts.failures += 1;
-            }
-            self.logs.insert((formula, universe), log);
+        let (formula, universe) = entry;
+        let same = |n: &&mut Need| n.universe == *universe && n.formula == *formula;
+        match needed.iter_mut().find(same) {
+            Some(need) if operands.is_none() => need.operands = None,
+            Some(_) => {}
+            None => needed.push(Need {
+                formula: formula.clone(),
+                universe: *universe,
+                operands,
+            }),
         }
     }
 
-    /// The automata of `formulas`, in order, from one exec: `ltl2tgba -D`
-    /// for lassos, `ltlf2dfa` for finite words.
-    fn translate(&mut self, formulas: &[&Formula]) -> Result<Vec<Raw>, String> {
-        self.counts.translations += 1;
-        self.counts.formulas += formulas.len() as u64;
-        let mut input = String::new();
-        for formula in formulas {
-            let line = format!("{formula}\n");
-            if line.matches('\n').count() != 1 {
-                return Err(format!("cannot put {formula} on one line"));
+    /// Fills `logs` for every entry of `needed`, except the conjunctions
+    /// with a failed operand: one translation exec for all, and from the
+    /// first that fails, one exec per formula, several at a time.
+    fn count_all(&mut self, needed: Vec<Need>) {
+        if needed.is_empty() {
+            return;
+        }
+        // The conjunctions last, so that each sees its operands fail.
+        let (conjunctions, mut needed): (Vec<Need>, Vec<Need>) =
+            (needed.into_iter()).partition(|need| need.operands.is_some());
+        let plain = needed.len();
+        needed.extend(conjunctions);
+        if !self.batch_failed {
+            let formulas: Vec<&Formula> = needed.iter().map(|n| &n.formula).collect();
+            let start = Instant::now();
+            let batch = translate::batch(&formulas, self.semantics, self.limits);
+            self.counts.tool_time += start.elapsed();
+            self.counts.translations += 1;
+            self.counts.formulas += formulas.len() as u64;
+            match batch {
+                Ok(automata) => {
+                    for (need, automaton) in needed.iter().zip(automata) {
+                        if !self.skips(need) {
+                            self.count(need, Some(automaton));
+                        }
+                    }
+                    return;
+                }
+                // A batch of one was that formula's own exec.
+                Err(_) if needed.len() == 1 => return self.count(&needed[0], None),
+                Err(_) => self.batch_failed = true,
             }
-            input.push_str(&line);
         }
-        let (tool, options) = match self.semantics {
-            Semantics::Infinite => ("ltl2tgba", &["-D", "-H"][..]),
-            Semantics::Finite => ("ltlf2dfa", &["-Ht"][..]),
-        };
-        let mut command = Command::new(tool);
-        command.args(options).args(["-F", "-"]);
+        let (plain, conjunctions) = needed.split_at(plain);
+        self.count_each(plain);
+        self.count_each(conjunctions);
+    }
+
+    /// Counts each of `needed`, from one translation exec each.
+    fn count_each(&mut self, needed: &[Need]) {
+        let needed: Vec<&Need> = needed.iter().filter(|need| !self.skips(need)).collect();
+        let formulas: Vec<&Formula> = needed.iter().map(|n| &n.formula).collect();
         let start = Instant::now();
-        let output = process::run(&mut command, &input, self.limits);
+        let automata = translate::each(&formulas, self.semantics, self.limits);
         self.counts.tool_time += start.elapsed();
-        let output = output.map_err(|e| format!("{tool}: {e}"))?;
-        if !output.status.success() {
-            return Err(format!("{tool}: {}", output.stderr.trim()));
+        self.counts.translations += formulas.len() as u64;
+        self.counts.formulas += formulas.len() as u64;
+        for (need, automaton) in needed.into_iter().zip(automata) {
+            self.count(need, automaton.ok());
         }
-        let automata = output
-            .stdout
-            .split_inclusive("--END--")
-            .filter(|doc| doc.contains("--BODY--"))
-            .map(hoa::parse_raw)
-            .collect::<Result<Vec<_>, _>>()?;
-        if automata.len() != formulas.len() {
-            return Err(format!(
-                "{tool}: {} automata for {} formulas",
-                automata.len(),
-                formulas.len()
-            ));
-        }
-        Ok(automata)
+    }
+
+    /// Whether `need` is a conjunction with a failed operand, which is then
+    /// recorded as skipped. It gets no entry in `logs`, since its count was
+    /// not tried.
+    fn skips(&mut self, need: &Need) -> bool {
+        let failed = need.operands.iter().flatten().any(|operand| {
+            let log = self.logs.get(&(operand.clone(), need.universe));
+            log.is_some_and(Option::is_none)
+        });
+        self.counts.skipped += u64::from(failed);
+        failed
+    }
+
+    /// Counts `need` on its automaton, where the translation gave one.
+    fn count(&mut self, need: &Need, automaton: Option<Raw>) {
+        let universe = need.universe;
+        let log = automaton.and_then(|a| match self.semantics {
+            Semantics::Infinite => self.log_count(&a, universe).ok(),
+            Semantics::Finite => self.log_count_finite(&a, universe).ok(),
+        });
+        self.counts.failures += u64::from(log.is_none());
+        self.logs.insert((need.formula.clone(), universe), log);
     }
 
     /// The log2 count of `automaton` over a universe of `universe` atoms:
