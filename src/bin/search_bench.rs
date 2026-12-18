@@ -85,31 +85,37 @@
 //! the first generation with one and its time (`null` with none), under
 //! `--climb on` what the gate gives without the climb (`pre_climb`: its
 //! repairs, errors, pairs, and wall time, `null` otherwise), and the counters of the oracle, the counter and the
-//! grader. It is read by `bench/graded_stats.py`.
+//! grader. It is read by `bench/graded_stats.py`. `stopped_by` is
+//! `generations` (`null` with no search), or `killed` on the line that the
+//! run writes on SIGTERM before it exits with status 143: that line has the
+//! counters so far, and `null` for what the rest of the run would have
+//! given, `repairs` included ("Killed runs" in `docs/dev/search.md`).
 
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use gawain::count::{Counter, Objectives, Side};
+use gawain::count::{Counter, Counts, Objectives, Side};
 use gawain::instance::{classify, initial, Instance};
 use gawain::ltl::{BinaryOp, Formula};
 use gawain::mcc::{properties, Net};
 use gawain::oracle::abstraction::Abstraction;
 use gawain::oracle::explicit::Explicit;
 use gawain::oracle::nuxmv::{exclusive_groups, Nuxmv};
-use gawain::oracle::process::Limits;
+use gawain::oracle::process::{on_sigterm, Limits};
 use gawain::oracle::spin::Spin;
 use gawain::oracle::tapaal::Tapaal;
 use gawain::oracle::traces::TraceSet;
-use gawain::oracle::{implications_each, Backend, Lasso, Oracle, Semantics, Verdict, Words};
+use gawain::oracle::{
+    implications_each, Backend, Counters, Lasso, Oracle, Semantics, Verdict, Words,
+};
 use gawain::rers::Model;
 use gawain::search::{
-    gate, gate_climbed, invariant, random_search, search, ClimbCounts, Params, Repair, Rng,
-    RuleSet, Status, Steering,
+    gate, gate_climbed, invariant, random_search, search, Budget, ClimbCounts, GradeCounts, Params,
+    Repair, Rng, RuleSet, Spent, Status, Steering,
 };
 
 const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--archive-parents R] [--semantic-dedup off|on] [--mutate-first off|on] [--abstraction on|off] [--log-queries PATH]";
@@ -129,6 +135,80 @@ const GATE_LIMITS: Limits = Limits {
     timeout: Duration::from_secs(10),
     memory_bytes: 4 << 30,
 };
+
+/// What the run has gathered so far, for the line written on SIGTERM.
+#[derive(Default)]
+struct Live {
+    /// The JSON object so far, with no closing brace.
+    head: Mutex<String>,
+    spent: Mutex<Spent>,
+    counters: Mutex<Counters>,
+    /// Locked for good by whichever thread prints the one line.
+    printing: Mutex<()>,
+}
+
+static LIVE: LazyLock<Live> = LazyLock::new(Live::default);
+
+impl Live {
+    /// Keeps `head` as the fields known so far.
+    fn set_head(&self, head: &str) {
+        *self.head.lock().expect("the head") = head.to_string();
+    }
+
+    /// Prints `out`, an object with a trailing comma and no closing brace,
+    /// unless the other thread has begun to print, when this never returns.
+    fn print(&self, mut out: String) {
+        std::mem::forget(self.printing.lock().expect("the output"));
+        out.pop();
+        println!("{out}}}");
+    }
+
+    /// Prints the line of a run stopped at its cap: the fields written so
+    /// far, the counters as of the last step that published them, and
+    /// `null` for what only the rest of the run would have given.
+    fn print_killed(&self, start: Instant) {
+        let mut out = self.head.lock().expect("the head").clone();
+        let spent = self.spent.lock().expect("the search's record").clone();
+        let counters = *self.counters.lock().expect("the counters");
+        // Quotes in a string value are escaped, so this matches names only.
+        let has = |out: &str, name: &str| out.contains(&format!("\"{name}\":"));
+        if out.is_empty() {
+            out.push('{');
+        }
+        if !has(&out, "bred") {
+            budget_fields(&mut out, &spent.budget, start);
+            count_fields(&mut out, &spent.counts, false);
+        }
+        for name in [
+            "phi",
+            "seed",
+            "instance",
+            "best_failing_status",
+            "holding",
+            "climb_steps",
+            "climb_checked",
+            "climb_pairs",
+            "climb_refuted",
+            "climb_site_pairs",
+            "climb_site_skipped",
+            "gate_errors",
+            "pruning_pairs",
+            "pruning_refuted",
+            "pre_climb",
+            "repairs",
+            "search_wall",
+            "gate_wall",
+        ] {
+            if !has(&out, name) {
+                field(&mut out, name, "null");
+            }
+        }
+        field(&mut out, "stopped_by", "\"killed\"");
+        oracle_fields(&mut out, &counters, &spent.grading);
+        field(&mut out, "wall", &seconds(start.elapsed()));
+        self.print(out);
+    }
+}
 
 #[derive(Default)]
 struct Args {
@@ -341,6 +421,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let start = Instant::now();
+    on_sigterm(move || LIVE.print_killed(start));
     let limits = Limits {
         timeout: Duration::from_secs(args.timeout),
         memory_bytes: args.memory_mb << 20,
@@ -462,6 +543,7 @@ fn search_on<B: Backend>(
         Some(_) => Oracle::memo_only(backend),
         None => Oracle::new(backend, words, SPOT_LIMITS),
     };
+    oracle.publish_counters(&LIVE.counters);
     let mut out = String::from("{");
     field(&mut out, "phi", &json(&phi.to_string()));
     field(&mut out, "seed", &args.seed.to_string());
@@ -487,6 +569,7 @@ fn search_on<B: Backend>(
     );
     field(&mut out, "semantic_dedup", &args.semantic_dedup.to_string());
     field(&mut out, "mutate_first", &args.mutate_first.to_string());
+    LIVE.set_head(&out);
     let class = match classify(&phi, &mut oracle) {
         Instance::Satisfied => "satisfied".to_string(),
         Instance::Degenerate => "degenerate".to_string(),
@@ -516,6 +599,7 @@ fn search_on<B: Backend>(
             Err(reason) => field(&mut out, "initial_error", &json(&reason)),
         }
     }
+    LIVE.set_head(&out);
     let mut repairs = String::from("[]");
     let mut grading = Default::default();
     let mut search_wall = 0.0;
@@ -532,6 +616,7 @@ fn search_on<B: Backend>(
             archive_parents: args.archive_parents,
             semantic_dedup: args.semantic_dedup,
             mutate_first: args.mutate_first,
+            spent: Some(&LIVE.spent),
             ..Params::new(args.generations, args.population)
         };
         let mut rng = Rng::new(args.seed);
@@ -551,55 +636,8 @@ fn search_on<B: Backend>(
         );
         search_wall = searched.elapsed().as_secs_f64();
         grading = counts;
-        field(&mut out, "bred", &budget.bred.to_string());
-        field(&mut out, "scored", &budget.scored.to_string());
-        field(&mut out, "archive_size", &budget.archive.to_string());
-        let times: Vec<String> = (budget.progress.iter())
-            .map(|p| format!("{:.3}", (p.time - start).as_secs_f64()))
-            .collect();
-        let holders: Vec<String> = (budget.progress.iter())
-            .map(|p| p.holders.to_string())
-            .collect();
-        field(
-            &mut out,
-            "generation_times",
-            &format!("[{}]", times.join(",")),
-        );
-        field(
-            &mut out,
-            "generation_holders",
-            &format!("[{}]", holders.join(",")),
-        );
-        let first = budget.progress.iter().position(|p| p.holders > 0);
-        let or_null = |x: Option<String>| x.unwrap_or("null".to_string());
-        field(
-            &mut out,
-            "first_holder_generation",
-            &or_null(first.map(|g| g.to_string())),
-        );
-        field(
-            &mut out,
-            "first_holder_time",
-            &or_null(first.map(|g| times[g].clone())),
-        );
-        field(&mut out, "demoted", &budget.demotion.demoted.to_string());
-        field(
-            &mut out,
-            "demotion_pairs",
-            &budget.demotion.pairs.to_string(),
-        );
-        let k = counter.counts();
-        field(
-            &mut out,
-            "count_time",
-            &format!("{:.3}", k.time.as_secs_f64()),
-        );
-        field(
-            &mut out,
-            "count_wait",
-            &format!("{:.3}", k.wait.as_secs_f64()),
-        );
-        field(&mut out, "count_failures", &k.failures.to_string());
+        budget_fields(&mut out, &budget, start);
+        count_fields(&mut out, &counter.counts(), true);
         let best = population
             .iter()
             .filter(|s| !s.holds())
@@ -608,6 +646,9 @@ fn search_on<B: Backend>(
         field(&mut out, "best_failing_status", &format!("{best:.6}"));
         let holding = population.iter().filter(|s| s.holds()).count();
         field(&mut out, "holding", &holding.to_string());
+        let mut head = out.clone();
+        field(&mut head, "search_wall", &format!("{search_wall:.3}"));
+        LIVE.set_head(&head);
         let gated = Instant::now();
         let (outcome, climbed) = if args.climb {
             gate_climbed(
@@ -674,7 +715,67 @@ fn search_on<B: Backend>(
         field(&mut out, "pre_climb", &before);
     }
     field(&mut out, "repairs", &repairs);
-    let c = oracle.counters();
+    let stopped = match class.as_str() {
+        "satisfied" => "null",
+        _ => "\"generations\"",
+    };
+    field(&mut out, "stopped_by", stopped);
+    oracle_fields(&mut out, &oracle.counters(), &grading);
+    report(&oracle.backend().inner, &mut out);
+    field(&mut out, "search_wall", &format!("{search_wall:.3}"));
+    field(&mut out, "gate_wall", &format!("{gate_wall:.3}"));
+    field(&mut out, "wall", &seconds(start.elapsed()));
+    LIVE.print(out);
+    Ok(())
+}
+
+/// The fields of what the search bred and when, on the clock of `start`.
+fn budget_fields(out: &mut String, budget: &Budget, start: Instant) {
+    field(out, "bred", &budget.bred.to_string());
+    field(out, "scored", &budget.scored.to_string());
+    field(out, "archive_size", &budget.archive.to_string());
+    let times: Vec<String> = (budget.progress.iter())
+        .map(|p| format!("{:.3}", (p.time - start).as_secs_f64()))
+        .collect();
+    let holders: Vec<String> = (budget.progress.iter())
+        .map(|p| p.holders.to_string())
+        .collect();
+    field(out, "generation_times", &format!("[{}]", times.join(",")));
+    field(
+        out,
+        "generation_holders",
+        &format!("[{}]", holders.join(",")),
+    );
+    let first = budget.progress.iter().position(|p| p.holders > 0);
+    let or_null = |x: Option<String>| x.unwrap_or("null".to_string());
+    field(
+        out,
+        "first_holder_generation",
+        &or_null(first.map(|g| g.to_string())),
+    );
+    field(
+        out,
+        "first_holder_time",
+        &or_null(first.map(|g| times[g].clone())),
+    );
+    field(out, "demoted", &budget.demotion.demoted.to_string());
+    field(out, "demotion_pairs", &budget.demotion.pairs.to_string());
+}
+
+/// The fields of the counter's work. `count_wait` is `null` unless the
+/// search has `ended`.
+fn count_fields(out: &mut String, k: &Counts, ended: bool) {
+    field(out, "count_time", &seconds(k.time));
+    let wait = match ended {
+        true => seconds(k.wait),
+        false => "null".to_string(),
+    };
+    field(out, "count_wait", &wait);
+    field(out, "count_failures", &k.failures.to_string());
+}
+
+/// The fields of the oracle's and the grader's counters.
+fn oracle_fields(out: &mut String, c: &Counters, grading: &GradeCounts) {
     for (name, value) in [
         ("queries", c.queries),
         ("memo_hits", c.memo_hits),
@@ -688,32 +789,25 @@ fn search_on<B: Backend>(
         ("lassos", grading.lassos as u64),
         ("refuting", grading.refuting as u64),
     ] {
-        field(&mut out, name, &value.to_string());
+        field(out, name, &value.to_string());
     }
     for (name, time) in [
         ("backend_time", c.backend_time),
         ("spot_time", c.spot_time),
         ("lasso_time", c.lasso_time),
     ] {
-        field(&mut out, name, &format!("{:.3}", time.as_secs_f64()));
+        field(out, name, &format!("{:.3}", time.as_secs_f64()));
     }
-    report(&oracle.backend().inner, &mut out);
     field(
-        &mut out,
+        out,
         "grade_time",
         &format!("{:.4}", grading.time.as_secs_f64()),
     );
-    field(&mut out, "search_wall", &format!("{search_wall:.3}"));
-    field(&mut out, "gate_wall", &format!("{gate_wall:.3}"));
-    field(
-        &mut out,
-        "wall",
-        &format!("{:.3}", start.elapsed().as_secs_f64()),
-    );
-    out.pop();
-    out.push('}');
-    println!("{out}");
-    Ok(())
+}
+
+/// `time` in seconds, to the millisecond.
+fn seconds(time: Duration) -> String {
+    format!("{:.3}", time.as_secs_f64())
 }
 
 /// `repairs` as a JSON array, each marked with whether `trivial_at_start`,

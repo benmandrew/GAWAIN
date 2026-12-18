@@ -22,7 +22,7 @@ if [ "$1" = --one ]; then
 	mkdir -p "$out"
 	unit=mcc-memory-$(basename "$out")-$$
 	systemd-run --user --scope -q --unit="$unit" -p MemoryMax="${gb}G" -p MemorySwapMax=0 \
-		nice -n 10 timeout 3600 "$@" > "$out/stdout" 2> "$out/stderr" &
+		nice -n 10 timeout -k 30 3600 "$@" > "$out/stdout" 2> "$out/stderr" &
 	pid=$!
 	cg=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/$unit.scope
 	start=$(date +%s)

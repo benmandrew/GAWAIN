@@ -38,7 +38,7 @@ mod refuter;
 mod rng;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use demotion::{Demoter, DemotionCounts};
@@ -51,7 +51,7 @@ use refuter::{Prints, Refuter};
 pub use rng::Rng;
 
 pub use crate::count::Objectives;
-use crate::count::{Counter, Drift};
+use crate::count::{Counter, Counts, Drift};
 use crate::ltl::{BinaryOp, CanonicalMemo, Formula, Node, UnaryOp};
 use crate::oracle::process::Limits;
 use crate::oracle::{
@@ -118,9 +118,31 @@ pub struct Params {
     /// parent: one whose [`Formula::canonical`] form differs. Off, a slot
     /// crosses first and its partner can be the parent or a copy of it.
     pub mutate_first: bool,
+    /// Where the search keeps what it has spent so far, for a thread that
+    /// reports it while this one runs.
+    pub spent: Option<&'static Mutex<Spent>>,
+}
+
+/// What a search has spent so far, as of its last completed step.
+#[derive(Clone, Debug, Default)]
+pub struct Spent {
+    /// The candidates, as of the last generation scored.
+    pub budget: Budget,
+    /// The counter's work, as of the last batch counted. The wait is added
+    /// only when the search ends.
+    pub counts: Counts,
+    /// The grader's work, as of the last selection.
+    pub grading: GradeCounts,
 }
 
 impl Params {
+    /// Applies `change` to [`Params::spent`] when it is asked for.
+    fn record(&self, change: impl FnOnce(&mut Spent)) {
+        if let Some(spent) = self.spent {
+            change(&mut spent.lock().expect("the search's record"));
+        }
+    }
+
     /// A run of `generations` rounds of `population`, with the default
     /// status and PEREDUR's default rates.
     pub fn new(generations: usize, population: usize) -> Self {
@@ -137,6 +159,7 @@ impl Params {
             archive_parents: 0.0,
             semantic_dedup: false,
             mutate_first: false,
+            spent: None,
         }
     }
 }
@@ -192,15 +215,22 @@ struct Counting {
 
 impl Counting {
     /// Runs `body` with a counting thread over `counter`, then records in
-    /// `counter` how long `body` waited for it.
-    fn run<R>(counter: &mut Counter, body: impl FnOnce(&mut Counting) -> R) -> R {
+    /// `counter` how long `body` waited for it. `done` sees the counter's
+    /// work after each batch, on the counting thread.
+    fn run<R>(
+        counter: &mut Counter,
+        done: impl Fn(Counts) + Send,
+        body: impl FnOnce(&mut Counting) -> R,
+    ) -> R {
         let (jobs, inbox) = mpsc::channel::<Vec<Formula>>();
         let (outbox, results) = mpsc::channel();
         let worker_counter = &mut *counter;
         let (result, wait) = std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
                 for candidates in inbox {
-                    if outbox.send(worker_counter.objectives(&candidates)).is_err() {
+                    let objectives = worker_counter.objectives(&candidates);
+                    done(worker_counter.counts());
+                    if outbox.send(objectives).is_err() {
                         break;
                     }
                 }
@@ -363,6 +393,7 @@ pub fn search<B: Backend>(
     rng: &mut Rng,
 ) -> (Vec<Scored>, GradeCounts, Budget) {
     assert!(params.population >= 1, "the population needs a member");
+    let counted = |counts| params.record(|spent| spent.counts = counts);
     let atoms: Vec<Arc<str>> = phi.atoms().into_iter().collect();
     let mut grader = Grader::new(phi);
     // The stored lassos only grow, so the whole pool is regraded against
@@ -370,12 +401,13 @@ pub fn search<B: Backend>(
     let mut regrade = |pool: &mut Vec<Scored>, oracle: &Oracle<B>| {
         if params.status.graded() {
             grader.rescore(pool, oracle.lassos());
+            params.record(|spent| spent.grading = grader.counts());
         }
     };
     let mut demoter =
         (params.demotion).then(|| Demoter::new(&atoms, oracle.semantics(), spot_limits));
     let mut archive = Archive::default();
-    let (population, mut budget) = Counting::run(counter, |counting| {
+    let (population, mut budget) = Counting::run(counter, counted, |counting| {
         let mut population = score(vec![phi.clone()], phi, oracle, counting);
         archive.record(&population);
         let mut budget = Budget {
@@ -384,6 +416,7 @@ pub fn search<B: Backend>(
             ..Budget::default()
         };
         budget.end_generation(archive.members.len());
+        params.record(|spent| spent.budget = budget.clone());
         regrade(&mut population, oracle);
         population = select_with(
             population,
@@ -409,6 +442,10 @@ pub fn search<B: Backend>(
             let kept = drop_valid(scored, invariant, oracle.semantics(), spot_limits);
             archive.record(&kept);
             budget.end_generation(archive.members.len());
+            if let Some(demoter) = &demoter {
+                budget.demotion = demoter.counts();
+            }
+            params.record(|spent| spent.budget = budget.clone());
             population.extend(kept);
             regrade(&mut population, oracle);
             population = select_with(
@@ -455,9 +492,10 @@ pub fn random_search<B: Backend>(
     rng: &mut Rng,
 ) -> (Vec<Scored>, GradeCounts, Budget) {
     assert!(params.population >= 1, "the population needs a member");
+    let counted = |counts| params.record(|spent| spent.counts = counts);
     let atoms: Vec<Arc<str>> = phi.atoms().into_iter().collect();
     let mut grader = Grader::new(phi);
-    let (mut archive, budget) = Counting::run(counter, |counting| {
+    let (mut archive, budget) = Counting::run(counter, counted, |counting| {
         let mut archive = score(vec![phi.clone()], phi, oracle, counting);
         // `seen` keeps a key per archive member for the run; the memo lets
         // a child's key share the canonical subtrees of its parents'.
@@ -473,6 +511,7 @@ pub fn random_search<B: Backend>(
         };
         let mut holders = archive.iter().filter(|s| s.holds()).count();
         budget.end_generation(holders);
+        params.record(|spent| spent.budget = budget.clone());
         for _ in 0..params.generations {
             let drawn = draw_parents(archive.len(), params.population, rng);
             let parents: Vec<&Scored> = drawn.into_iter().map(|i| &archive[i]).collect();
@@ -487,6 +526,7 @@ pub fn random_search<B: Backend>(
                     .inspect(|s| holders += usize::from(s.holds())),
             );
             budget.end_generation(holders);
+            params.record(|spent| spent.budget = budget.clone());
         }
         (archive, budget)
     });
@@ -1280,9 +1320,11 @@ fn gate_climbed_with<B: Backend>(
             objectives: vec![1.0, r.similarity, r.semantic],
         })
         .collect();
-    pool.extend(Counting::run(counter, |counting| {
-        score(tops, phi, oracle, counting)
-    }));
+    pool.extend(Counting::run(
+        counter,
+        |_| {},
+        |counting| score(tops, phi, oracle, counting),
+    ));
     gate.repairs = survivors(
         phi,
         &pool,
