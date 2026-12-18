@@ -48,7 +48,9 @@ strength-only objective, `tuned-axes`, `mutation-axes`, `tuned-archive` and
 `tuned-axes-archive` for the strength and closeness objectives and the
 GA's holder archive, `tuned-dedup` and `tuned-axes-dedup` for semantic
 deduplication, `tuned-feed` and `tuned-axes-feed` for parents drawn from
-the archive ("Crowding" in docs/dev/search.md), and `tuned-log`, `tuned` writing each back-end
+the archive ("Crowding" in docs/dev/search.md),
+`tuned-gated-mutate-first` and `tuned-axes-feed-mutate-first` for mutation
+before crossover ("Breeding order" in docs/dev/search.md), and `tuned-log`, `tuned` writing each back-end
 query to <run>.queries for examples/abstraction_replay.rs, and `repair` for
 repair mode; see ARMS. The `random` and
 `states` arms of the ablation ran from commit `ddd9648` (tag `archive/graded-arms`),
@@ -198,6 +200,14 @@ ARMS = {
     'tuned-axes-feed': TUNED + ['--objectives', 'axes', '--archive', 'on',
                                 '--archive-parents', '0.5'],
     'tuned-axes-dedup': TUNED + ['--objectives', 'axes', '--semantic-dedup', 'on'],
+    # Mutation before crossover, with a distinct partner, on the gated arm,
+    # whose gate then reads every parent, and on the best crowding arm
+    # ("Breeding order" in docs/dev/search.md).
+    'tuned-gated-mutate-first': TUNED + ['--monotone-direction', 'gated',
+                                         '--mutate-first', 'on'],
+    'tuned-axes-feed-mutate-first': TUNED + ['--objectives', 'axes', '--archive', 'on',
+                                             '--archive-parents', '0.5',
+                                             '--mutate-first', 'on'],
     # `tuned` writing every back-end query to <run>.queries, for
     # examples/abstraction_replay.rs.
     'tuned-log': TUNED + ['--log-queries', '{log}'],

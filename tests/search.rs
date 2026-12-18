@@ -989,3 +989,34 @@ fn search_bench_runs_the_order_arms() {
         found
     );
 }
+
+#[test]
+fn search_bench_runs_the_mutate_first_arm() {
+    let test = "search_bench_runs_the_mutate_first_arm";
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
+        return;
+    }
+    let model = write_model("ack-mutate-first.smv", MODEL);
+    let run = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_search_bench"))
+            .args(["--backend", "nuxmv", "--model"])
+            .arg(&model)
+            .args(["--atoms", ATOMS, "--ltl", PHI, "--seed", "4"])
+            .args(["--generations", "20", "--population", "30"])
+            .args(["--status", "binary", "--monotone-direction", "gated"])
+            .args(extra)
+            .output()
+            .expect("run search_bench");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let plain = run(&[]);
+    assert!(plain.contains("\"mutate_first\":false"), "{plain}");
+    let arm = run(&["--mutate-first", "on"]);
+    say(&arm);
+    assert!(arm.contains("\"mutate_first\":true"), "{arm}");
+    assert_eq!(count(&arm, "bred"), count(&plain, "bred"));
+    let found = bench_repairs(&arm);
+    assert!(!found.is_empty(), "no repair: {arm}");
+    confirm(&model, ATOMS, &found);
+}
