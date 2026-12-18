@@ -791,6 +791,26 @@ fn a_strictly_implied_holder_is_demoted() {
 }
 
 #[test]
+fn demotion_compares_under_the_semantics_of_the_runs() {
+    let test = "demotion_compares_under_the_semantics_of_the_runs";
+    if !have(&["ltlfilt", "ltlf2dfa"], test) {
+        return;
+    }
+    let atoms: Vec<std::sync::Arc<str>> = ["a", "b"].into_iter().map(Into::into).collect();
+    let phi = parse("G F a");
+    // On a finite word both G F a and F G a say that a holds at the end, so
+    // the first implies the second. A lasso that alternates a refutes it.
+    let pool = vec![
+        scored("G F a", true, &phi),
+        scored("(F G a) | b", true, &phi),
+    ];
+    for (semantics, demoted) in [(Semantics::Finite, true), (Semantics::Infinite, false)] {
+        let mut demoter = Demoter::new(&atoms, semantics, LIMITS);
+        assert_eq!(demoter.demoted(&pool), [false, demoted], "{semantics:?}");
+    }
+}
+
+#[test]
 fn the_climb_reaches_strict_proved_strengthenings() {
     let test = "the_climb_reaches_strict_proved_strengthenings";
     if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {

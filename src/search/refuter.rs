@@ -43,14 +43,9 @@ impl Refuter {
     /// formulas asked about later.
     pub(super) fn new(atoms: BTreeSet<Arc<str>>, semantics: Semantics, enabled: bool) -> Self {
         let atoms: Vec<Arc<str>> = atoms.into_iter().collect();
-        let words = match (enabled, semantics) {
-            (false, _) => Vec::new(),
-            (true, Semantics::Infinite) => {
-                Words::sample(atoms.iter().cloned(), SEED).packed(&atoms)
-            }
-            (true, Semantics::Finite) => {
-                Words::sample_finite(atoms.iter().cloned(), SEED).packed(&atoms)
-            }
+        let words = match enabled {
+            false => Vec::new(),
+            true => Words::sample_under(semantics, atoms.iter().cloned(), SEED).packed(&atoms),
         };
         Refuter {
             semantics,

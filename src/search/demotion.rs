@@ -53,10 +53,11 @@ pub struct Demoter {
 
 impl Demoter {
     /// A demoter with no verdicts yet, over the formula atoms `atoms`.
-    /// Every Spot exec runs under `semantics` and `limits`.
+    /// The fingerprint words are those of `semantics`, and every Spot exec
+    /// runs under `semantics` and `limits`.
     pub fn new(atoms: &[Arc<str>], semantics: Semantics, limits: Limits) -> Self {
         Demoter {
-            words: Words::sample(atoms.iter().cloned(), WORDS_SEED),
+            words: Words::sample_under(semantics, atoms.iter().cloned(), WORDS_SEED),
             canonical: CanonicalMemo::default(),
             prints: HashMap::new(),
             proved: HashMap::new(),

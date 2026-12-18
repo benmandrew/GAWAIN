@@ -27,13 +27,13 @@ use std::sync::Arc;
 
 use crate::ltl::Formula;
 
-use super::{Lasso, Packed, Valuation};
+use super::{Lasso, Packed, Semantics, Valuation};
 
 /// The number of sampled words, and so of bits in a [`Fingerprint`].
 const N_WORDS: usize = 256;
 const MAX_PREFIX: u64 = 2;
 const MAX_CYCLE: u64 = 3;
-/// The longest word of [`Words::sample_finite`], as long as the longest
+/// The longest finite word of [`Words::sample_under`], as long as the longest
 /// lasso.
 const MAX_FINITE: u64 = MAX_PREFIX + MAX_CYCLE;
 
@@ -67,10 +67,23 @@ impl Words {
         Words { words }
     }
 
-    /// [`Words::sample`], but with finite words of 1 to [`MAX_FINITE`]
-    /// positions, which are the only words that say anything about an
-    /// implication under LTLf.
-    pub(crate) fn sample_finite<I>(atoms: I, seed: u64) -> Self
+    /// The sample whose words can refute an implication under `semantics`:
+    /// [`Words::sample`] under LTL, and finite words of 1 to
+    /// [`MAX_FINITE`] positions under LTLf. `G F a -> F G a` holds on every
+    /// finite word and fails on a lasso, so the two are never mixed.
+    pub(crate) fn sample_under<I>(semantics: Semantics, atoms: I, seed: u64) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Arc<str>>,
+    {
+        match semantics {
+            Semantics::Infinite => Words::sample(atoms, seed),
+            Semantics::Finite => Words::sample_finite(atoms, seed),
+        }
+    }
+
+    /// The finite words of [`Words::sample_under`].
+    fn sample_finite<I>(atoms: I, seed: u64) -> Self
     where
         I: IntoIterator,
         I::Item: Into<Arc<str>>,
