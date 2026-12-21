@@ -22,7 +22,8 @@ import subprocess
 
 UNARY = {'!', 'X', 'X[!]', 'F', 'G'}
 BINARY = {'&', '|', '->', '<->', 'xor', 'U', 'R', 'W', 'M'}
-TOKEN = re.compile(r'\s*(X\[!\]|<->|->|xor|"[^"]*"|[()!&|]|[A-Za-z_][A-Za-z0-9_.]*)')
+TOKEN = re.compile(r'\s*(X\[!\]|<->|->|xor|"[^"]*"|[()!&|]|[A-Za-z_][A-Za-z0-9_.]*|[01])')
+CONSTANT = {'true': 'true', '1': 'true', 'false': 'false', '0': 'false'}
 PLAIN_AP = re.compile(r'[a-z_][A-Za-z0-9_]*$')
 
 
@@ -77,8 +78,8 @@ def _unit(tokens, k):
     if t in UNARY:
         child, k = _unit(tokens, k + 1)
         return (t, child), k
-    if t in ('true', 'false'):
-        return (t,), k + 1
+    if t in CONSTANT:
+        return (CONSTANT[t],), k + 1
     if t in BINARY or t == ')':
         raise ValueError(f'unexpected {t}')
     return ('ap', t.strip('"')), k + 1
@@ -146,14 +147,19 @@ def read_trace_set(path):
         elif line.startswith('formula '):
             psi = line[len('formula '):]
         elif line[:2] in ('+ ', '- '):
-            states, k = [], None
-            for t in line[2:].split():
-                if t == '|':
-                    k = len(states)
-                else:
-                    states.append(t)
-            (pos if line[0] == '+' else neg).append((states, k))
+            (pos if line[0] == '+' else neg).append(read_trace(line[2:]))
     return semantics, atoms, psi, pos, neg
+
+
+def read_trace(text):
+    """(states, k) of a trace as a trace set writes it, without the sign."""
+    states, k = [], None
+    for t in text.split():
+        if t == '|':
+            k = len(states)
+        else:
+            states.append(t)
+    return states, k
 
 
 def holds(tree, trace, atoms, finite):
