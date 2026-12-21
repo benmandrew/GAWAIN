@@ -70,6 +70,12 @@ The fix is `bench/lmcs_fix.py` (checks in `bench/lmcs_check.py`, `bench/lmcs_che
 
 For each realisable SYNTCOMP TLSF spec, synthesise a controller with `ltlsynt` and use it as M. Then strengthen the guarantees until M violates them. This set is optional now that no ground truth is needed. It is the only source that runs on PEREDUR's existing TLSF/SPOT toolchain without a model-checker front end.
 
+## 7. Students' answers (Little Tricky Logic)
+
+The artifact of Greenman et al., *Little Tricky Logic: Misconceptions in the Understanding of LTL* ([Zenodo 16756051](https://zenodo.org/records/16756051), CC BY 4.0), holds students' English-to-LTL answers, each coded with its misconceptions. Zenodo refuses this machine, so the archive was fetched by hand and unpacked into `bench/data/zenodo/ltl-tricky/`. `bench/repair_human.py` makes repair instances from rounds 2 to 4 ("Students' faults" in `docs/dev/exact.md`). The FM 2024 artifact on finite-trace LTL ([Zenodo 12770102](https://doi.org/10.5281/zenodo.12770102)), in `bench/data/zenodo/ltl-misc/`, gives more answers once its spreadsheets are exported to CSV (`--source fm`).
+
+The Alloy4Fun dataset ([Zenodo 4676413](https://doi.org/10.5281/zenodo.4676413)) logs every model students sent to its exercises, one JSON-lines file per exercise, in `bench/data/zenodo/alloy4fun/`. `bench/repair_alloy.py` grounds the Trash LTL exercise (`9jPK8KBWzjFmBx4Hb.json`) to propositional LTL over 1 or 2 files. The other temporal exercise, Train (`FwCGymHmbqcziisH5.json`), is not read yet.
+
 ## Excluded
 
 - HWMCC LIVE: properties are compiled into the circuit, so there is no formula left to weaken.
