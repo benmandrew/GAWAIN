@@ -113,11 +113,23 @@ fn lex(text: &str) -> Result<Vec<(usize, Token)>, ParseError> {
             continue;
         }
         if c == '"' {
-            let close = rest[1..]
-                .find('"')
-                .ok_or_else(|| error(offset, "unterminated quoted atom".into()))?;
-            tokens.push((offset, Token::Atom(rest[1..1 + close].to_string())));
-            offset += close + 2;
+            // A backslash keeps the next character, so `\"` is `"`, as in Spot.
+            let mut name = String::new();
+            let mut chars = rest.char_indices().skip(1);
+            let close = loop {
+                match chars.next() {
+                    Some((i, '"')) => break Some(i),
+                    Some((_, '\\')) => match chars.next() {
+                        Some((_, escaped)) => name.push(escaped),
+                        None => break None,
+                    },
+                    Some((_, other)) => name.push(other),
+                    None => break None,
+                }
+            }
+            .ok_or_else(|| error(offset, "unterminated quoted atom".into()))?;
+            tokens.push((offset, Token::Atom(name)));
+            offset += close + 1;
             continue;
         }
         if c.is_ascii_digit() {
@@ -381,6 +393,8 @@ mod tests {
     fn quoted_atoms_may_hold_any_text() {
         assert_eq!(f("F\"a b\""), Formula::unary(Eventually, a("a b")));
         assert_eq!(f("\"U\" U \"W\""), Formula::binary(Until, a("U"), a("W")));
+        assert_eq!(f(r#""a\"b\\""#), a("a\"b\\"));
+        assert_eq!(f(r#""a\b""#), a("ab"));
     }
 
     #[test]

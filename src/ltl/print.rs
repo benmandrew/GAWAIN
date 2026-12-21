@@ -1,10 +1,10 @@
 //! Printers for Spot, SPIN and nuXmv.
 //!
 //! The Spot printer is `Display`. It omits parentheses that Spot's precedence
-//! makes redundant, and quotes any atom Spot would misread. The SPIN and
-//! nuXmv printers parenthesise every non-atomic operand of a binary operator,
-//! since their precedence tables differ from Spot's and from each other's.
-//! They print atom names verbatim, so a name must already be a valid
+//! makes redundant, and quotes any atom Spot would misread, escaping `"` and
+//! `\` with a backslash as Spot does. The SPIN and nuXmv printers parenthesise
+//! every non-atomic operand of a binary operator, since their precedence
+//! tables differ from Spot's and from each other's. They print atom names verbatim, so a name must already be a valid
 //! identifier in the target language.
 
 use std::fmt::{self, Write};
@@ -84,7 +84,16 @@ fn spot(formula: &Formula, out: &mut impl Write) -> fmt::Result {
         Node::True => out.write_str("true"),
         Node::False => out.write_str("false"),
         Node::Atom(name) if is_plain_spot_atom(name) => out.write_str(name),
-        Node::Atom(name) => write!(out, "\"{name}\""),
+        Node::Atom(name) => {
+            out.write_char('"')?;
+            for c in name.chars() {
+                if matches!(c, '"' | '\\') {
+                    out.write_char('\\')?;
+                }
+                out.write_char(c)?;
+            }
+            out.write_char('"')
+        }
         Node::Unary(op, child) => {
             out.write_str(match op {
                 UnaryOp::Not => "!",
@@ -291,6 +300,16 @@ mod tests {
         }
         assert_eq!(Formula::atom("req_1").to_string(), "req_1");
         assert_eq!(Formula::atom("Uab").to_string(), "Uab");
+    }
+
+    #[test]
+    fn spot_escapes_quotes_and_backslashes_in_atoms() {
+        assert_eq!(Formula::atom("a\"b").to_string(), r#""a\"b""#);
+        assert_eq!(Formula::atom("a\\").to_string(), r#""a\\""#);
+        for name in ["\"", "a\"b", "\\", "a\\", "\\\""] {
+            let formula = Formula::atom(name);
+            assert_eq!(f(&formula.to_string()), formula, "{formula}");
+        }
     }
 
     #[test]
