@@ -2,7 +2,8 @@
 //! small model, and the `weaken` binary's exit status, for a proper, a
 //! degenerate and an already-true property. Then the initial-state
 //! predicate on nuXmv, and the gate dropping a repair that it implies and,
-//! on a degenerate instance, ¬φ and a repair that implies it.
+//! on a degenerate instance, ¬φ and a repair that implies it, unless φ is
+//! unsatisfiable.
 //!
 //! Each test skips, with a reason on stderr, when a tool is missing.
 
@@ -169,4 +170,43 @@ fn the_gate_drops_a_repair_true_at_the_start_only_with_init() {
     };
     assert_eq!(kept(&Formula::tt()), ["F p", "G p | !p"]);
     assert_eq!(kept(&init), ["F p"]);
+}
+
+#[test]
+fn the_gate_keeps_repairs_of_an_unsatisfiable_phi() {
+    let test = "the_gate_keeps_repairs_of_an_unsatisfiable_phi";
+    if !have(&["nuXmv", "ltlfilt", "ltl2tgba"], test) {
+        return;
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("instance-toggle-unsat.smv");
+    std::fs::write(&path, TOGGLE).expect("write model");
+    let backend = Nuxmv::new(&path, ["p"], LIMITS);
+    let mut oracle = Oracle::new(backend, Words::sample(["p"], 1), LIMITS);
+    // φ has no model, so ¬φ is valid and every candidate implies it. Both
+    // holders stay, though `F !p` would drop under a satisfiable φ.
+    let phi = parse("G p & F !p");
+    let population: Vec<Scored> = ["F p", "F !p"]
+        .iter()
+        .map(|text| Scored {
+            formula: parse(text),
+            objectives: vec![1.0, 0.5, 0.5],
+        })
+        .collect();
+    let mut counter = Counter::new(&phi, Semantics::Infinite, LIMITS);
+    let outcome = gate(
+        &phi,
+        &population,
+        &Formula::tt(),
+        &mut oracle,
+        &mut counter,
+        LIMITS,
+        LIMITS,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(outcome.phi_unsatisfiable);
+    let mut kept: Vec<String> = (outcome.repairs.iter())
+        .map(|r| r.formula.to_string())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["F !p", "F p"]);
 }

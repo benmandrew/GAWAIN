@@ -411,6 +411,8 @@ A repair must keep some of φ's behaviour. A φ' that M satisfies only by contra
 
 This is the analogue of PEREDUR's well-separation rule. It is exact and has no parameter, and it takes over the role that the degeneracy filter had for degenerate instances: they are searched, and the gate reports only candidates that agree with φ somewhere. The weakenings of `φ | χ` shape that the filter guarded against still pass, because they overlap with φ, but each is now reported with its share and kept.
 
+An unsatisfiable φ has no behaviour to keep, and ¬φ is valid, so the rule would drop every candidate. Students write such answers: 7 of the 46 instances from Little Tricky Logic and 17 of the 324 from Alloy4Fun at one file ("Students' faults" in `exact.md`), on which no search run listed a repair. The gate therefore adds the pair φ ⇒ false to the same exec, and when Spot proves it, the third pair drops nothing. `Gate::phi_unsatisfiable` and `search_bench`'s `phi_unsatisfiable` record it.
+
 ### The front of strength and closeness
 
 Until this rule, strength alone decided maximality: a survivor was dropped when another one strictly implied it. In repair mode that let a strong but distant repair hide a closer one: `G F b` implies the weakening `G (a -> F b)` of φ = `G (a -> X b)`, so the weakening, with share 0, was dropped for a repair that drops some of φ's runs. Now s hides r only when s is strictly stronger and share(s) ≤ share(r). The reported set is the front of strength (implication) against closeness (share): each repair is either not implied by any other, or closer to φ than every repair that implies it.

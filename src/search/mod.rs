@@ -931,6 +931,10 @@ pub struct Gate {
     pub before_climb: Option<(Box<Gate>, Duration)>,
     /// What the cutoff left undone.
     pub cut: GateCut,
+    /// Whether Spot proved φ unsatisfiable. ¬φ is then valid, so the gate
+    /// keeps candidates that imply it, as there is no behaviour of φ to
+    /// keep.
+    pub phi_unsatisfiable: bool,
 }
 
 /// What a gate left undone because the time of [`set_cutoff`] came. Every
@@ -1068,7 +1072,8 @@ pub fn maximal_set(
 /// under `limits`; a pair Spot cannot decide proves nothing, so it keeps
 /// its candidate), and flags each that Spot proves `phi` implies
 /// ([`Repair::weakening`]). A candidate that implies ¬φ shares no
-/// behaviour with φ, so it replaces φ rather than repairing it. Each
+/// behaviour with φ, so it replaces φ rather than repairing it, unless φ
+/// is unsatisfiable ([`Gate::phi_unsatisfiable`]) and has none. Each
 /// survivor gets its [`Drift`] from `counter`. Then it keeps only the
 /// maximal ones, in one set over weakenings and the rest alike: a
 /// candidate is dropped when another survivor is strictly stronger and
@@ -1238,6 +1243,7 @@ fn gate_climbed_with<B: Backend>(
         pruning_pairs: gate.pruning_pairs,
         pruning_refuted: gate.pruning_refuted,
         cut: gate.cut,
+        phi_unsatisfiable: gate.phi_unsatisfiable,
         ..Gate::default()
     };
     finish(&mut before, oracle, limits);
@@ -1487,9 +1493,11 @@ fn survivors(
     // Pair 3k asks whether φ implies candidate k, for its flag, pair 3k + 1
     // whether candidate k is valid modulo the invariant, which the search's
     // filter may have let through on a failed batch, and pair 3k + 2
-    // whether candidate k implies ¬φ, so that φ ∧ φ'k is unsatisfiable.
+    // whether candidate k implies ¬φ, so that φ ∧ φ'k is unsatisfiable. The
+    // last pair asks whether φ implies false, so that the third is moot.
     let not_phi = Formula::unary(UnaryOp::Not, phi.clone());
-    let pairs: Vec<(&Formula, &Formula)> = holding
+    let ff = Formula::ff();
+    let mut pairs: Vec<(&Formula, &Formula)> = holding
         .iter()
         .flat_map(|s| {
             [
@@ -1499,14 +1507,17 @@ fn survivors(
             ]
         })
         .collect();
+    pairs.push((phi, &ff));
     let calls = cut_calls();
-    let (proved, error) = implications_each(&pairs, semantics, limits);
+    let (mut proved, error) = implications_each(&pairs, semantics, limits);
     gate.cut.filter = cut_calls() > calls;
     gate.errors.extend(error);
+    gate.phi_unsatisfiable = proved.pop() == Some(true);
+    let unsatisfiable = gate.phi_unsatisfiable;
     let mut candidates: Vec<Repair> = holding
         .iter()
         .zip(proved.chunks(3))
-        .filter(|(_, proved)| !proved[1] && !proved[2])
+        .filter(|(_, proved)| !proved[1] && (unsatisfiable || !proved[2]))
         .map(|(s, proved)| Repair {
             formula: s.formula.clone(),
             weakening: proved[0],
