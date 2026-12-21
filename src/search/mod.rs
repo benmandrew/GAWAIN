@@ -118,6 +118,9 @@ pub struct Params {
     /// parent: one whose [`Formula::canonical`] form differs. Off, a slot
     /// crosses first and its partner can be the parent or a copy of it.
     pub mutate_first: bool,
+    /// Atoms that mutation draws besides φ's, such as the model's, so that
+    /// a search can bring back an atom that φ has lost.
+    pub vocabulary: &'static [Arc<str>],
     /// Where the search keeps what it has spent so far, for a thread that
     /// reports it while this one runs.
     pub spent: Option<&'static Mutex<Spent>>,
@@ -143,6 +146,13 @@ impl Params {
         }
     }
 
+    /// The atoms that mutation draws from.
+    fn atoms(&self, phi: &Formula) -> Vec<Arc<str>> {
+        let mut atoms = phi.atoms();
+        atoms.extend(self.vocabulary.iter().cloned());
+        atoms.into_iter().collect()
+    }
+
     /// A run of `generations` rounds of `population`, with the default
     /// status and PEREDUR's default rates.
     pub fn new(generations: usize, population: usize) -> Self {
@@ -159,6 +169,7 @@ impl Params {
             archive_parents: 0.0,
             semantic_dedup: false,
             mutate_first: false,
+            vocabulary: &[],
             spent: None,
         }
     }
@@ -393,10 +404,10 @@ fn pool_archive(
 
 /// Runs the search from `phi` and returns the final population, best first,
 /// with the cost of grading the status and the candidates spent. Mutation
-/// draws atoms from `phi`'s atoms only. Under [`Params::archive`] the final
-/// population is pooled with every distinct holder seen and cut again
-/// by [`select`]; the archive breeds nothing, so the run and its
-/// budget are those of the search without it.
+/// draws atoms from `phi`'s atoms and [`Params::vocabulary`]. Under
+/// [`Params::archive`] the final population is pooled with every distinct
+/// holder seen and cut again by [`select`]; the archive breeds nothing, so
+/// the run and its budget are those of the search without it.
 ///
 /// Once the time of [`set_cutoff`] has come the search breeds no more and
 /// discards a generation not yet scored and filtered, whose missing answers
@@ -412,7 +423,7 @@ pub fn search<B: Backend>(
 ) -> (Vec<Scored>, GradeCounts, Budget) {
     assert!(params.population >= 1, "the population needs a member");
     let counted = |counts| params.record(|spent| spent.counts = counts);
-    let atoms: Vec<Arc<str>> = phi.atoms().into_iter().collect();
+    let atoms = params.atoms(phi);
     let mut grader = Grader::new(phi);
     // The stored lassos only grow, so the whole pool is regraded against
     // one set before it is ranked.
@@ -518,7 +529,7 @@ pub fn random_search<B: Backend>(
 ) -> (Vec<Scored>, GradeCounts, Budget) {
     assert!(params.population >= 1, "the population needs a member");
     let counted = |counts| params.record(|spent| spent.counts = counts);
-    let atoms: Vec<Arc<str>> = phi.atoms().into_iter().collect();
+    let atoms = params.atoms(phi);
     let mut grader = Grader::new(phi);
     let (mut archive, budget) = Counting::run(counter, counted, |counting| {
         let mut archive = score(vec![phi.clone()], phi, oracle, counting);
@@ -2126,6 +2137,21 @@ mod tests {
             mutate_first,
             ..Params::new(1, 3)
         }
+    }
+
+    #[test]
+    fn mutation_draws_the_vocabulary_besides_phi() {
+        let phi = f("G (a -> F b)");
+        let vocabulary: Vec<Arc<str>> = ["b", "c"].into_iter().map(Arc::from).collect();
+        let params = Params {
+            vocabulary: vocabulary.leak(),
+            ..Params::new(1, 1)
+        };
+        assert_eq!(
+            Params::new(1, 1).atoms(&phi),
+            [Arc::from("a"), Arc::from("b")]
+        );
+        assert_eq!(params.atoms(&phi), ["a", "b", "c"].map(Arc::from));
     }
 
     #[test]

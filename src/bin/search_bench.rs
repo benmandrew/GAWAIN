@@ -17,6 +17,7 @@
 //!     [--archive-parents R] [--semantic-dedup off|on]
 //!     [--mutate-first off|on]
 //!     [--abstraction on|off] [--log-queries PATH] [--deadline SECS]
+//!     [--vocabulary a,b,...]
 //! ```
 //!
 //! - `nuxmv`: `--model` is an SMV file, `--atoms` its DEFINEs and `--ltl`
@@ -27,12 +28,14 @@
 //! - `spin`: `--model` is a stepwise Promela file from
 //!   `bench/beem/search_models.py`, `--atoms` its atom macros.
 //! - `tapaal`: `--model` is an MCC instance directory and `--property` the
-//!   full id of one LTL property, which gives φ and the atoms.
+//!   full id of one LTL property, which gives the atoms, and φ unless
+//!   `--ltl` does.
 //! - `traces`: `--model` is a trace-set file (`oracle::traces`) and `--ltl`
 //!   φ. M is its positive traces, read under its semantics, behind
 //!   `Oracle::memo_only` as in `weaken --traces`.
 //!
-//! Every group keeps only φ's atoms, since mutation draws no other.
+//! Mutation draws φ's atoms, and those of `--vocabulary` besides. Every
+//! group keeps only these.
 //! `--timeout` and `--memory-mb` bound each back-end call (default 120 s
 //! and 4096 MB). Every instance but a satisfied one (M ⊨ φ) is searched,
 //! a degenerate one (M ⊨ ¬φ) included, since a repair need not weaken φ.
@@ -125,7 +128,7 @@ use gawain::search::{
     GradeCounts, Params, Repair, Rng, RuleSet, Spent, Status, Steering,
 };
 
-const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--archive-parents R] [--semantic-dedup off|on] [--mutate-first off|on] [--abstraction on|off] [--log-queries PATH] [--deadline SECS]";
+const USAGE: &str = "usage: search_bench --backend nuxmv|explicit|spin|tapaal|traces --model PATH [--atoms a,b,...] [--ltl 'φ'] [--property ID] --seed N --generations G --population P --status binary|graded|graded-feasible|graded-reserve-D [--timeout SECS] [--memory-mb MB] [--initial ignore|flag|filter] [--search ga|random] [--semantic accepted|rejected|strength] [--objectives semantic|axes] [--crossover-rate R] [--monotone-share R] [--monotone-direction both|weaken|gated] [--rules peredur|ordered] [--demotion off|on] [--climb off|on] [--archive off|on] [--archive-parents R] [--semantic-dedup off|on] [--mutate-first off|on] [--abstraction on|off] [--log-queries PATH] [--deadline SECS] [--vocabulary a,b,...]";
 
 /// Each `ltlfilt` and `ltl2tgba` batch, as in `weaken`.
 const SPOT_LIMITS: Limits = Limits {
@@ -301,6 +304,7 @@ struct Args {
     mutate_first: bool,
     abstraction: Option<bool>,
     log_queries: Option<String>,
+    vocabulary: Vec<String>,
     deadline: Option<Deadline>,
 }
 
@@ -314,6 +318,15 @@ enum Initial {
     /// Also conjoin it to the invariant, so those repairs drop.
     #[default]
     Filter,
+}
+
+/// The parts of a comma-separated list.
+fn list(value: &str) -> Vec<String> {
+    let parts = value.split(',').map(str::trim);
+    parts
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -339,14 +352,8 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "--backend" => args.backend = value.clone(),
             "--model" => args.model = value.clone(),
-            "--atoms" => {
-                args.atoms = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty())
-                    .map(String::from)
-                    .collect()
-            }
+            "--atoms" => args.atoms = list(&value),
+            "--vocabulary" => args.vocabulary = list(&value),
             "--ltl" => args.ltl = Some(value.parse().map_err(|e| format!("--ltl: {e}"))?),
             "--property" => args.property = Some(value.clone()),
             "--seed" => args.seed = number()?,
@@ -555,7 +562,7 @@ fn run() -> Result<(), String> {
             search_on(
                 &args,
                 backend,
-                property.formula,
+                args.ltl.clone().unwrap_or(property.formula),
                 &atoms,
                 Vec::new(),
                 start,
@@ -584,7 +591,8 @@ fn search_on<B: Backend>(
     start: Instant,
     report: impl FnOnce(&B, &mut String),
 ) -> Result<(), String> {
-    let used = phi.atoms();
+    let mut used = phi.atoms();
+    used.extend(args.vocabulary.iter().map(|a| Arc::from(&**a)));
     if let Some(missing) = used.iter().find(|a| !atoms.iter().any(|b| b == &***a)) {
         return Err(format!("the atoms lack {missing}"));
     }
@@ -689,6 +697,7 @@ fn search_on<B: Backend>(
             archive_parents: args.archive_parents,
             semantic_dedup: args.semantic_dedup,
             mutate_first: args.mutate_first,
+            vocabulary: Vec::from_iter(used).leak(),
             spent: Some(&LIVE.spent),
             ..Params::new(args.generations, args.population)
         };
