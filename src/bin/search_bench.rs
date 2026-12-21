@@ -204,6 +204,7 @@ impl Live {
             "gate_errors",
             "pruning_pairs",
             "pruning_refuted",
+            "phi_unsatisfiable",
             "pre_climb",
             "repairs",
             "search_wall",
@@ -790,6 +791,11 @@ fn search_on<B: Backend>(
             &mut out,
             "pruning_refuted",
             &outcome.pruning_refuted.to_string(),
+        );
+        field(
+            &mut out,
+            "phi_unsatisfiable",
+            &outcome.phi_unsatisfiable.to_string(),
         );
         let before = match &outcome.before_climb {
             Some((before, time)) => format!(
