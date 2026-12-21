@@ -2,7 +2,9 @@
 //!
 //! One post-order pass of local folds: boolean identities, double negation,
 //! constants through every temporal operator, `G G φ` and `F F φ`, and the
-//! self-joins `φ U φ`, `φ W φ`, `φ R φ`. Each fold is an equivalence.
+//! self-joins `φ U φ`, `φ W φ`, `φ R φ`. Each fold is an equivalence on
+//! infinite words. On finite words all but that of `X false` are, since `X` is
+//! weak there and `X false` holds at the last position.
 
 use super::{BinaryOp, Formula, Node, UnaryOp};
 

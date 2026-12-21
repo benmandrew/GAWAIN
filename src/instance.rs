@@ -69,6 +69,30 @@ pub fn initial<B: Backend>(
     atoms: &BTreeSet<Arc<str>>,
     oracle: &mut Oracle<B>,
 ) -> Result<Formula, String> {
+    initial_letters(atoms, oracle).map(|letters| disjunction(atoms, &letters))
+}
+
+/// The disjunction of `letters` over `atoms`.
+fn disjunction(atoms: &BTreeSet<Arc<str>>, letters: &BTreeSet<Valuation>) -> Formula {
+    (letters.iter())
+        .map(|letter| {
+            (atoms.iter())
+                .map(|a| match letter.contains(a) {
+                    true => Formula::atom(a),
+                    false => Formula::unary(UnaryOp::Not, Formula::atom(a)),
+                })
+                .reduce(|l, r| Formula::binary(BinaryOp::And, l, r))
+                .unwrap_or_else(Formula::tt)
+        })
+        .reduce(|l, r| Formula::binary(BinaryOp::Or, l, r))
+        .unwrap_or_else(Formula::ff)
+}
+
+/// The disjuncts of [`initial`].
+pub fn initial_letters<B: Backend>(
+    atoms: &BTreeSet<Arc<str>>,
+    oracle: &mut Oracle<B>,
+) -> Result<BTreeSet<Valuation>, String> {
     let first = |lasso: &Lasso| -> Option<Valuation> {
         let at = lasso.prefix().first().or(lasso.cycle().first())?;
         Some(at.intersection(atoms).cloned().collect())
@@ -78,20 +102,9 @@ pub fn initial<B: Backend>(
         if letters.len() > INITIAL_LETTERS {
             return Err(format!("more than {INITIAL_LETTERS} initial letters"));
         }
-        let init = (letters.iter())
-            .map(|letter| {
-                (atoms.iter())
-                    .map(|a| match letter.contains(a) {
-                        true => Formula::atom(a),
-                        false => Formula::unary(UnaryOp::Not, Formula::atom(a)),
-                    })
-                    .reduce(|l, r| Formula::binary(BinaryOp::And, l, r))
-                    .unwrap_or_else(Formula::tt)
-            })
-            .reduce(|l, r| Formula::binary(BinaryOp::Or, l, r))
-            .unwrap_or_else(Formula::ff);
+        let init = disjunction(atoms, &letters);
         match oracle.check(&init) {
-            Verdict::Holds => return Ok(init),
+            Verdict::Holds => return Ok(letters),
             Verdict::Fails(run) => {
                 let letter = first(&run).ok_or("an empty run")?;
                 if !letters.insert(letter) {
