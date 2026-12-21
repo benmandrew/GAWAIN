@@ -64,6 +64,11 @@ impl Packed {
         Packed { len, start, atoms }
     }
 
+    /// The length, the cycle's first position, and the word of each atom.
+    pub(crate) fn parts(&self) -> (usize, usize, &[u64]) {
+        (self.len, self.start, &self.atoms)
+    }
+
     fn mask(&self) -> u64 {
         u64::MAX >> (64 - self.len)
     }

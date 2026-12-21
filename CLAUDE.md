@@ -1,6 +1,6 @@
 # GAWAIN
 
-GAWAIN (Genetic Algorithm for Weakening Against Implementations under NSGA-II) weakens a specification against a model by genetic search, in Rust. `PLAN.md` holds the goal and the open tasks only. The oracle design is in `docs/dev/oracle-performance.md`, the search loop and output gate in `docs/dev/search.md`, the evaluation and its results in `docs/dev/evaluation.md`, the benchmark sources in `bench/notes/sources.md`, and the Lean proofs of the operator orders and rule soundness in `proofs/README.md`.
+GAWAIN (Genetic Algorithm for Weakening Against Implementations under NSGA-II) weakens a specification against a model by genetic search, in Rust. `PLAN.md` holds the goal and the open tasks only. The oracle design is in `docs/dev/oracle-performance.md`, the search loop and output gate in `docs/dev/search.md`, the evaluation and its results in `docs/dev/evaluation.md`, the exact solver for the closest repairs in `docs/dev/exact.md`, the benchmark sources in `bench/notes/sources.md`, and the Lean proofs of the operator orders and rule soundness in `proofs/README.md`.
 
 ## Decisions
 
