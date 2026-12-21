@@ -119,9 +119,19 @@ The first two commands run the solver on trace sets and on models. Models take `
 
 The number of repairs and the time are medians. The first two tiers hold ψ on 75% of the trace sets and 45% of the models, and a repair at least as strong as ψ on 97% and 93%. On models the deadline leaves the searches 10 s, which cut many short of 30 generations. Five more seeds of each arm with 60 s of search, the limit of the solver, raise the share of runs that list ψ by 1 to 3 points. Spot left 679 of the comparisons with ψ open among the 235,419 repairs that the searches listed on trace sets, and each counts as a miss.
 
+**Against ATLAS.** [ATLAS](https://doi.org/10.5281/zenodo.14578202) (Zhang et al., ICSE 2025) learns LTL from traces by MaxSAT. In its repair mode it keeps as many edges of the old formula's DAG as it can, then makes the formula as small as it can, within a bound on the nodes.
+
+```
+bench/repair_atlas.py FAULTS --atlas ATLAS-main --out FILE [--negatives] [--learn]
+```
+
+The script writes that task for each trace set: φ as the old formula, the positive traces, every operator ATLAS has, and the nodes of φ plus 4 as the bound, solved by OpenWBO in 60 s. ATLAS has no finite words, `W`, `R`, or constants, so it takes 211 of the 392 test trace sets. On these it returns ψ on 19.9%, where the solver puts ψ first on 59.2%, and it takes 1.9 s at the median. 45% of its answers are trivial. Its edges have no order, so exchanging the sides of `->` or `U` keeps every edge: ATLAS returns ψ on 16 of the 18 `swap` faults, where the solver's first tier has it on 4, and on none of the 21 `atom` faults, where the first tier has it on all. Given also the negative traces of the set (`--negatives`), which ψ labelled and the solver never sees, ATLAS returns ψ on 76.3% and runs out of time on 26. Given the negatives without φ (`--learn`), it returns ψ on 37.0% and runs out of time on 103, at 6 jobs on 20 cores. On the students' answers ATLAS returns ψ on none of the 46 of Little Tricky Logic and the 44 under LTL of FM 2024, and on 6.2% of the 320 it takes of Alloy4Fun at 1 file, where the solver puts ψ first on 21.7%, 34.1%, and 13.8%.
+
 **Incomparable and contradicting faults.** When neither ψ nor φ implies the other, the solver lists ψ on 56.7% of 127 trace sets, against 19.1% for `ga-tuned`. The first tier contains ψ on all 28 trace sets and all 14 models with the fault `atom`, and no search lists it on more than 39.6% and 37.1%. The output gate of the searches drops a repair that contradicts φ ("Overlap with φ" in `search.md`), so they list ψ on none of the 29 trace sets where ψ does.
 
 **Where the searches do better.** On trace sets `ga-tuned` lists ψ more often than the first tier for `addcond` (75.0% against 57.1%) and `exclusive` (68.2% against 42.9%), and on models, in the runs of 60 s, a search is ahead for `addcond`, `exclusive`, `dropcond`, `tempop`, and `regroup`, each on 14 faults. Except for `tempop`, these faults need more than one edit to undo, and a cheaper repair comes first; for `addcond` and `exclusive` it is usually stronger than ψ. The advantage of the solver falls as ψ gets further from φ: on trace sets it lists ψ on 88.8% of the faults where ψ costs 1 edit as written, 43.9% at 2, and 30.3% beyond, where `ga-tuned` has 29.7%.
+
+**Spelling.** The edit cost is counted on φ as written. `bench/repair_respell.py bench/results/repair-faults.tsv FLAGS > TABLE` spells each test trace-set φ otherwise with `ltlfilt`, and the solver ran on each table as above. Spot's own printing, with no flags, joins chains of `&` and drops repeated operands and `G G`, which changes the tree of 176 of the 392 φ. ψ is then in the first tier on 61.0% against 63.3%, and every row whose tree is unchanged is as before. Spot's simplified form (`-r`) gives 43.6%, and negation normal form (`--nnf`) 50.8%; against Spot's printing, they change the least cost on 20 and 12 trace sets and whether ψ is in the first tier on 70 and 40. The fault was planted in the spelling of ψ, so the spelling of φ is evidence of what was meant, and rewriting it loses some.
 
 **All atoms on RERS.** `bench/repair_full.py` gives each of the 119 RERS faults every atom of its model, from 10 to 69 with a median of 32. The solver proves the least cost on all 119, and it is the same as with 8 atoms on 117. The median time to the end of the first tier rises from 0.19 s to 0.27 s, and the longest is 59.6 s, nearly all of it in the model checker. On the 81 test faults ψ is in the first tier on 42, against 43 with 8 atoms.
 
@@ -166,17 +176,21 @@ The searches ran as on the planted faults. At 2 files they stopped at a 30,000 s
 
 | Set | Instances | Solver, first tier | Solver, up to cost 4 | `ga-tuned` | `ga` | `mutation` |
 |---|---|---|---|---|---|---|
-| Little Tricky Logic | 46 | 21.7% | 60.9% | 3.5% | 5.7% | 5.4% |
-| FM 2024 | 56 | 32.1% | 80.4% | 8.2% | 6.5% | 5.6% |
-| Alloy4Fun, 1 file | 324 | 18.2% | 50.3% | 8.0% | 10.0% | 10.2% |
+| Little Tricky Logic | 46 | 21.7% | 60.9% | 6.1% | 7.2% | 6.1% |
+| FM 2024 | 56 | 32.1% | 80.4% | 8.6% | 6.6% | 5.7% |
+| Alloy4Fun, 1 file | 324 | 18.2% | 50.3% | 8.6% | 10.5% | 10.5% |
 | Alloy4Fun, 2 files | 411 | 4.1% | 18.2% | 1.8% | 1.0% | 0.5% |
 
-Every instance finished every tier up to cost 4 with every repair proved. The longest took 5.3 s on Little Tricky Logic, 32 s on FM 2024, and 127 s on Alloy4Fun. On Alloy4Fun the least cost is 1 on 256 of the 324 and 310 of the 411, but ψ moves deeper as files are added: grounding copies a student's single fix once per file, and ψ is beyond cost 4 on 161 instances at 1 file and 336 at 2.
+The solver's answer is a list: its tiers one after another, each strongest first. `bench/repair_rank.py SCORES` gives where ψ stands in it. ψ is in the first 5 places on 45.7% of Little Tricky Logic, 53.6% of FM 2024, 31.2% of Alloy4Fun at 1 file, and 5.1% at 2 files, and the median place where it is listed is 2, 3, 4, and 164.
 
-An unsatisfiable answer makes ¬φ valid, so the output gate of the searches drops every candidate. This happens on 7 Little Tricky Logic instances, 5 of FM 2024, and 17 of Alloy4Fun at 1 file, where no search run lists a repair. The solver has no such gate and lists ψ on 6 of the 7. No search run lists a repair on 4 satisfiable answers of FM 2024 and on the Alloy4Fun answer `e0` either, for a reason not yet found.
+Every instance finished every tier up to cost 4 with every repair proved. The longest took 5.3 s on Little Tricky Logic, 32 s on FM 2024, and 127 s on Alloy4Fun. On Alloy4Fun the least cost is 1 on 256 of the 324 and 310 of the 411, but ψ moves deeper as files are added: grounding copies a student's single fix once per file, and ψ is in no tier up to cost 4 on 161 instances at 1 file and 336 at 2. A tier holds only the repairs that no cheaper repair implies, so ψ is also missing when a cheaper repair stronger than ψ holds on every word of the set.
+
+**More words.** Each set has 20 random words of ψ. With `--words 200` the instances are the same, and the solver lists ψ up to cost 4 on 87.0% of Little Tricky Logic in place of 60.9%, on 80.4% of FM 2024 as before, and on 54.9% of Alloy4Fun at 1 file in place of 50.3%. ψ is in the first 5 places of the list on 82.6%, 57.1%, and 34.0%. On Little Tricky Logic the 20 words left 12 answers with a cheaper repair stronger than ψ, which the 200 refute: `(F r) & (F !r)`, for one, reaches `r U G !r` in 3 edits.
+
+An unsatisfiable answer makes ¬φ valid, and the overlap rule of the output gate used to drop every candidate. This happens on 7 Little Tricky Logic instances, 5 of FM 2024, and 17 and 7 of Alloy4Fun at 1 and 2 files. The gate now skips the rule when Spot proves φ unsatisfiable ("Overlap with φ" in `search.md`), and the searches were run again on these instances, so the table counts them. Every run then lists a repair on Little Tricky Logic and FM 2024, and `ga-tuned` lists ψ on 17.1% and 4.0% of these instances, averaged over its runs, where the solver lists it on 6 of the 7 Little Tricky Logic ones. On Alloy4Fun no run lists a repair for two answers that are the constant `false`. No search run lists a repair on 4 satisfiable answers of FM 2024 and on the Alloy4Fun answer `e0` either, for a reason not yet found.
 
 ## Limits
 
-- The least edit cost is a fact about formulas as written. Two spellings of φ can have different closest repairs.
-- ψ is known in the benchmark because it was planted or written down. A user sees a tier with a median of 2 members and has to choose.
+- The least edit cost is a fact about formulas as written. Two spellings of φ can have different closest repairs ("Spelling" above).
+- ψ is known in the benchmark because it was planted or written down. A user sees a tier with a median of 2 members and has to choose. Other orders within a tier do no better on the 562 planted test faults with a proof: ψ comes first on 40.4% strongest first, 42.0% when the member that agrees most with φ on the sample words comes first, and 39.5% when the one with the fewest symbols does (`bench/repair_rank.py SCORES --rows ROWS --faults bench/results/repair-faults.tsv`).
 - Strong next has no node of its own: `X[!] a` is read as `!X !a`, so changing it to a weak next costs 2.
