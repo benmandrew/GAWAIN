@@ -27,7 +27,7 @@ impl Formula {
     }
 
     /// nuXmv `LTLSPEC` syntax. nuXmv has no W, so `a W b` is printed as
-    /// `(a U b) | (G a)`.
+    /// `(a U b) | (G a)`, or as `b V (a | b)` when `b` is the smaller operand.
     pub fn to_nuxmv(&self) -> String {
         let mut out = String::new();
         explicit(&expand_weak_until(self), &NUXMV, &mut out);
@@ -35,12 +35,24 @@ impl Formula {
     }
 }
 
+/// Rewrites `a W b` as `(a U b) | G a`, or as `b R (a | b)` when `b` is the
+/// smaller operand. Both forms repeat one operand; repeating the larger one
+/// would double the output at each W nested inside it.
 fn expand_weak_until(formula: &Formula) -> Formula {
     formula.rewrite_post_order(|node| match node.node() {
+        Node::Binary(BinaryOp::WeakUntil, lhs, rhs)
+            if lhs.n_subformulae() <= rhs.n_subformulae() =>
+        {
+            Some(Formula::binary(
+                BinaryOp::Or,
+                Formula::binary(BinaryOp::Until, lhs.clone(), rhs.clone()),
+                Formula::unary(UnaryOp::Globally, lhs.clone()),
+            ))
+        }
         Node::Binary(BinaryOp::WeakUntil, lhs, rhs) => Some(Formula::binary(
-            BinaryOp::Or,
-            Formula::binary(BinaryOp::Until, lhs.clone(), rhs.clone()),
-            Formula::unary(UnaryOp::Globally, lhs.clone()),
+            BinaryOp::Release,
+            rhs.clone(),
+            Formula::binary(BinaryOp::Or, lhs.clone(), rhs.clone()),
         )),
         _ => None,
     })
@@ -243,7 +255,8 @@ fn explicit_operand(formula: &Formula, syntax: &Syntax, out: &mut String) {
 mod tests {
     use super::expand_weak_until;
     use crate::ltl::tests::{f, random_formulas};
-    use crate::ltl::{Formula, Node, UnaryOp};
+    use crate::ltl::{BinaryOp, Formula, Node, UnaryOp};
+    use crate::oracle::Words;
 
     fn identifier_atoms(formula: &Formula) -> Formula {
         formula.rewrite_post_order(|node| match node.node() {
@@ -262,8 +275,35 @@ mod tests {
         assert_eq!(expand_weak_until(&f("a W b")), f("(a U b) | G a"));
         assert_eq!(
             expand_weak_until(&f("(a W b) W c")),
-            f("(((a U b) | G a) U c) | G ((a U b) | G a)")
+            f("c R ((a U b) | G a | c)")
         );
+    }
+
+    #[test]
+    fn nested_w_prints_in_linear_size() {
+        let mut left = f("a");
+        let mut right = f("a");
+        for _ in 0..20 {
+            left = Formula::binary(BinaryOp::WeakUntil, left, f("b"));
+            right = Formula::binary(BinaryOp::WeakUntil, f("b"), right);
+        }
+        for formula in [left, right] {
+            assert!(formula.to_spin().len() < 1000, "{formula}");
+            assert!(formula.to_nuxmv().len() < 1000, "{formula}");
+        }
+    }
+
+    #[test]
+    fn expand_weak_until_keeps_the_meaning() {
+        let words = Words::sample(["a", "b", "req_1", "Grant", "U", "x y"], 1);
+        for formula in random_formulas(2000, 3) {
+            let expanded = expand_weak_until(&formula);
+            assert_eq!(
+                words.fingerprint(&expanded),
+                words.fingerprint(&formula),
+                "{formula}"
+            );
+        }
     }
 
     #[test]
