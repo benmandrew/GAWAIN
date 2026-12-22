@@ -12,6 +12,11 @@
 //! strongest first by how many sample words they accept. One that a repair
 //! implies is skipped. Otherwise M is asked, and a no comes with a run that
 //! refutes others too.
+//!
+//! Words that a repair must reject can be given too ([`Model::negatives`]).
+//! A formula that accepts one is left out as a formula that a run refutes
+//! is. [`Solver::question`] picks such a word, or one to add to the runs,
+//! that splits the repairs found.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -40,6 +45,9 @@ const BUSY: usize = 64;
 /// Separating words kept, newest first.
 const WITNESSES: usize = 256;
 
+/// How many repairs, first in the list, a question tries to split.
+const ASKED: usize = 8;
+
 /// A strongest repair of one cost.
 #[derive(Debug, Clone)]
 pub struct Member {
@@ -52,6 +60,7 @@ pub struct Member {
     pub accepts: f64,
     /// The share of the sample words on which it agrees with φ.
     pub agrees: f64,
+    meaning: Ref,
 }
 
 /// The repairs of one edit cost.
@@ -122,6 +131,8 @@ pub struct Model {
     pub groups: Vec<Vec<Arc<str>>>,
     /// Some of its runs.
     pub runs: Vec<Lasso>,
+    /// Words that a repair must reject. They are not runs of M.
+    pub negatives: Vec<Lasso>,
     /// Every letter that starts a run, or none when they are not known.
     pub initial: BTreeSet<Valuation>,
 }
@@ -135,6 +146,7 @@ pub struct Solver<F> {
     groups: Vec<Vec<u8>>,
     check: F,
     known: Vec<Word>,
+    negatives: Vec<Word>,
     /// Every letter that starts a run, or none when they are not known.
     initial: Vec<Vec<bool>>,
     /// The strongest repairs of the costs done, and what they spent.
@@ -170,6 +182,9 @@ impl<F: FnMut(&Formula) -> Verdict> Solver<F> {
             semantics: model.semantics,
             check,
             known,
+            negatives: (model.negatives.iter())
+                .map(|run| Word::from_lasso(run, &names))
+                .collect(),
             initial: (model.initial.iter())
                 .map(|letter| names.iter().map(|a| letter.contains(a)).collect())
                 .collect(),
@@ -265,6 +280,7 @@ impl<F: FnMut(&Formula) -> Verdict> Solver<F> {
                             .map(|(a, b)| (a ^ b).count_ones())
                             .sum(),
                     ),
+                meaning: m.meaning,
             })
             .collect();
         found.extend(members);
@@ -354,7 +370,9 @@ impl<F: FnMut(&Formula) -> Verdict> Solver<F> {
                 continue;
             }
             self.stats.meanings += 1;
-            if !self.refuted(means) {
+            let dag = self.edits.dag();
+            let rejects = self.negatives.iter().all(|w| !w.satisfies(dag, means));
+            if rejects && !self.refuted(means) {
                 out.push(Candidate {
                     tree,
                     meaning: means,
@@ -366,6 +384,71 @@ impl<F: FnMut(&Formula) -> Verdict> Solver<F> {
         }
         self.stats.candidates += out.len();
         out
+    }
+
+    /// A word on which some of `members` hold and others do not, among the
+    /// first eight of them. The split is as even as can be by weight
+    /// (after Eq. 3 of Mendoza et al., ICSE 2026, where every member weighs
+    /// the same). Telling whether it is a run of M or a word to reject
+    /// removes some. Splits are tried most even first, and those that an
+    /// implication or an exclusion between two members rules out are not
+    /// asked of the tableau. Atoms that the split does not need are false
+    /// throughout. `None` when no two of them can be told apart.
+    pub fn question(&mut self, members: &[Member]) -> Option<Lasso> {
+        let refs: Vec<Ref> = members.iter().take(ASKED).map(|m| m.meaning).collect();
+        let n = refs.len();
+        let empty = |goal: &[Ref], edits: &mut Edits| matches!(edits.word(goal), Some(None));
+        // implies[i][j]: no word has i and not j. apart[i][j]: none has both.
+        let mut implies = vec![vec![false; n]; n];
+        let mut apart = vec![vec![false; n]; n];
+        for i in 0..n {
+            for j in 0..n {
+                if i != j {
+                    implies[i][j] = empty(&[refs[i], refs[j].flip(true)], &mut self.edits);
+                    apart[i][j] = j < i && empty(&[refs[i], refs[j]], &mut self.edits);
+                    apart[j][i] |= apart[i][j];
+                }
+            }
+        }
+        let holds = |s: u32, i: usize| s >> i & 1 == 1;
+        // The member at place i weighs 1 / (i + 1), so a split decides the
+        // first places before the later ones.
+        let weight = |s: u32, yes: bool| -> f64 {
+            (0..n)
+                .filter(|&i| holds(s, i) == yes)
+                .map(|i| 1.0 / (i + 1) as f64)
+                .sum()
+        };
+        let mut splits: Vec<u32> = (1..(1u32 << n) - 1).collect();
+        splits.sort_by(|&s, &t| {
+            let even = |s| weight(s, true).min(weight(s, false));
+            even(t).total_cmp(&even(s))
+        });
+        for split in splits {
+            let possible = (0..n).all(|i| {
+                !holds(split, i)
+                    || (0..n).all(|j| {
+                        !(implies[i][j] && !holds(split, j)) && !(apart[i][j] && holds(split, j))
+                    })
+            });
+            if !possible {
+                continue;
+            }
+            let goal: Vec<Ref> = (0..n).map(|i| refs[i].flip(!holds(split, i))).collect();
+            if let Some(Some(mut word)) = self.edits.word(&goal) {
+                let dag = self.edits.dag();
+                let mut keep: Vec<usize> = (0..self.names.len()).collect();
+                for a in 0..self.names.len() {
+                    let fewer: Vec<usize> = keep.iter().copied().filter(|&b| b != a).collect();
+                    let simpler = word.clone().only(&fewer);
+                    if goal.iter().all(|&r| simpler.satisfies(dag, r)) {
+                        (word, keep) = (simpler, fewer);
+                    }
+                }
+                return Some(word.lasso(&self.names));
+            }
+        }
+        None
     }
 
     /// Whether a known run refutes `r`. The run moves to the front.
@@ -538,6 +621,7 @@ mod tests {
                 .collect(),
             initial: runs.iter().map(|r| r.prefix()[0].clone()).collect(),
             runs,
+            negatives: set.negatives().to_vec(),
         };
         let check = |f: &Formula| set.check(f);
         let mut solver = Solver::new(&phi.parse().unwrap(), &model, LIMITS, check).unwrap();
@@ -559,6 +643,41 @@ mod tests {
         assert!(found[1].contains(&"G b".to_string()), "{found:?}");
         // F b is weaker, and `!G a` is not.
         assert!(!found[1].contains(&"F b".to_string()), "{found:?}");
+    }
+
+    #[test]
+    fn a_repair_rejects_every_negative_word() {
+        // Only b always holds, and a word where it does is not wanted.
+        let traces = "semantics infinite\natoms a b\n+ 11 01 | 01\n+ 01 11 | 01\n- | 01\n";
+        let found = tiers("G a", traces, &[], 1);
+        assert_eq!(found[1], ["F a"]);
+    }
+
+    #[test]
+    fn a_question_splits_the_repairs() {
+        let traces = "semantics infinite\natoms a b\n+ 11 01 | 01\n+ 01 11 | 01\n";
+        let mut set = TraceSet::parse(traces).unwrap();
+        let runs = set.runs().unwrap().to_vec();
+        let model = Model {
+            atoms: ["a", "b"].map(Arc::from).to_vec(),
+            semantics: set.semantics(),
+            groups: Vec::new(),
+            initial: runs.iter().map(|r| r.prefix()[0].clone()).collect(),
+            runs,
+            negatives: Vec::new(),
+        };
+        let phi = "G a".parse().unwrap();
+        let mut solver = Solver::new(&phi, &model, LIMITS, |f: &Formula| set.check(f)).unwrap();
+        let members: Vec<Member> = (0..3).flat_map(|_| solver.tier().members).collect();
+        assert!(members.len() > 2, "{members:?}");
+        let word = solver.question(&members).unwrap();
+        let yes = (members.iter().take(ASKED))
+            .filter(|m| word.satisfies(&m.formula))
+            .count();
+        assert!(
+            yes > 0 && yes < members.len().min(ASKED),
+            "{yes} of {members:?}"
+        );
     }
 
     #[test]
@@ -589,6 +708,7 @@ mod tests {
                 .filter_map(|r| r.prefix().iter().chain(r.cycle()).next().cloned())
                 .collect(),
             runs: runs[..1].to_vec(),
+            negatives: Vec::new(),
         };
         let phi = "G(b -> G !c)".parse().unwrap();
         let mut solver = Solver::new(&phi, &model, LIMITS, |f: &Formula| set.check(f)).unwrap();
@@ -622,6 +742,7 @@ mod tests {
             groups: Vec::new(),
             initial: BTreeSet::new(),
             runs,
+            negatives: Vec::new(),
         };
         let phi = "!F a".parse().unwrap();
         let mut solver = Solver::new(&phi, &model, LIMITS, |f: &Formula| set.check(f)).unwrap();
@@ -665,6 +786,7 @@ mod tests {
             semantics: Semantics::Infinite,
             groups: Vec::new(),
             runs: Vec::new(),
+            negatives: Vec::new(),
             initial: BTreeSet::new(),
         };
         let phi = "a".parse().unwrap();

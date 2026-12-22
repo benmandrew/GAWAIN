@@ -145,6 +145,23 @@ impl Word {
         Word::new(&letters, run.prefix().len())
     }
 
+    /// This word over `atoms`, named, as a run.
+    pub fn lasso(&self, atoms: &[Arc<str>]) -> Lasso {
+        let letter = |p: usize| -> Valuation {
+            (atoms.iter().zip(&self.atoms))
+                .filter(|(_, values)| values[p / 64] >> (p % 64) & 1 == 1)
+                .map(|(a, _)| a.clone())
+                .collect()
+        };
+        let mut letters: Vec<Valuation> = (0..self.len).map(letter).collect();
+        let cycle = letters.split_off(self.start);
+        match cycle.is_empty() {
+            true => Lasso::finite(letters),
+            false => Lasso::new(letters, cycle),
+        }
+        .expect("a word has a position")
+    }
+
     /// A word in the oracle's packed form.
     pub(super) fn from_packed(run: &Packed) -> Self {
         let (len, start, atoms) = run.parts();
@@ -266,6 +283,21 @@ mod tests {
     use super::*;
     use crate::ltl::tests::random_formulas;
     use crate::search::Rng;
+
+    #[test]
+    fn a_word_named_reads_back_the_same() {
+        let atoms: Vec<Arc<str>> = ["a", "b"].map(Arc::from).to_vec();
+        let letters = |bits: &[[bool; 2]]| bits.iter().map(|l| l.to_vec()).collect::<Vec<_>>();
+        for (bits, start) in [
+            (letters(&[[true, false], [false, true], [true, true]]), 1),
+            (letters(&[[false, false], [true, false]]), 2),
+        ] {
+            let word = Word::new(&bits, start);
+            let run = word.lasso(&atoms);
+            assert_eq!(run.is_finite(), start == bits.len());
+            assert_eq!(Word::from_lasso(&run, &atoms), word);
+        }
+    }
 
     /// Every layout agrees with `Lasso::satisfies`.
     #[test]

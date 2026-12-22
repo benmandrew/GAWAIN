@@ -4,7 +4,7 @@
 //! ```text
 //! exact --dir bench/data/eval-traces --name NAME [--table FILE]
 //!     [--tiers N] [--cost MAX] [--most N] [--budget SECS]
-//!     [--timeout SECS] [--memory-mb MB]
+//!     [--timeout SECS] [--memory-mb MB] [--negatives on] [--ask N]
 //! ```
 //!
 //! `--table`, by default `instances.tsv` in `--dir`, has a row per instance
@@ -23,6 +23,14 @@
 //! repair was found. It is `bracket` when a limit or an unknown verdict
 //! leaves room for a closer one. `init` is false when the letters that start
 //! a run are not known, and then only a valid formula counts as trivial.
+//!
+//! `--negatives on` makes a repair reject the negative words of a trace set
+//! too. `--ask N` asks up to N questions while the tiers list two repairs or
+//! more: each is a word that splits them, which the table's `psi` answers
+//! by accepting it, so that it joins the runs, or rejecting it, so that it
+//! joins the negatives. The tiers are then found again. `asked` has the
+//! length and the number of atoms that ever hold of each question's word,
+//! and the rest of the row describes the last round.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -54,6 +62,9 @@ struct Args {
     cost: usize,
     most: usize,
     budget: Option<Duration>,
+    negatives: bool,
+    ask: usize,
+    psi: Option<Formula>,
 }
 
 fn main() -> ExitCode {
@@ -88,10 +99,19 @@ fn run() -> Result<(), String> {
         tiers: number("--tiers", take("--tiers"), 1)?,
         cost: number("--cost", take("--cost"), 4)?,
         most: number("--most", take("--most"), 4_000_000)?,
+        negatives: false,
+        ask: 0,
+        psi: None,
         budget: (take("--budget").map(|v| v.parse().map(Duration::from_secs_f64)))
             .transpose()
             .map_err(|e| format!("--budget: {e}"))?,
     };
+    let negatives = match take("--negatives").as_deref() {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(other) => return Err(format!("--negatives {other}: on or off")),
+    };
+    let ask = number("--ask", take("--ask"), 0)?;
     let table = take("--table").map_or(dir.join("instances.tsv"), PathBuf::from);
     if let Some(flag) = flags.keys().next() {
         return Err(format!("unknown flag {flag}"));
@@ -106,6 +126,16 @@ fn run() -> Result<(), String> {
         .find(|row: &HashMap<&str, &str>| row.get("name") == Some(&args.name.as_str()))
         .ok_or(format!("no instance {}", args.name))?;
     let cell = |key: &str| row.get(key).copied().unwrap_or("");
+    let args = Args {
+        negatives,
+        ask,
+        psi: match (ask, cell("psi")) {
+            (0, _) => None,
+            (_, "") => return Err("--ask needs a psi column".to_string()),
+            (_, psi) => Some(psi.parse().map_err(|e| format!("psi: {e:?}"))?),
+        },
+        ..args
+    };
     let model = dir.join(cell("model"));
     let path = model.to_string_lossy().into_owned();
     let atoms: Vec<String> = (cell("atoms").split(','))
@@ -121,7 +151,11 @@ fn run() -> Result<(), String> {
     match cell("backend") {
         "traces" => {
             let set = TraceSet::parse(&read(&model)?)?;
-            solve_on(&args, set, names, phi()?, Vec::new(), start)
+            let negatives = match args.negatives {
+                true => set.negatives().to_vec(),
+                false => Vec::new(),
+            };
+            solve_on(&args, set, names, phi()?, Vec::new(), negatives, start)
         }
         "explicit" => {
             let model = Model::parse(&read(&model)?).map_err(|e| e.to_string())?;
@@ -133,6 +167,7 @@ fn run() -> Result<(), String> {
                 names,
                 phi()?,
                 groups,
+                Vec::new(),
                 start,
             )
         }
@@ -144,12 +179,13 @@ fn run() -> Result<(), String> {
                 names,
                 phi()?,
                 groups,
+                Vec::new(),
                 start,
             )
         }
         "spin" => {
             let backend = Spin::stepwise(&path, &atoms, limits)?;
-            solve_on(&args, backend, names, phi()?, Vec::new(), start)
+            solve_on(&args, backend, names, phi()?, Vec::new(), Vec::new(), start)
         }
         "tapaal" => {
             let id = cell("property");
@@ -166,7 +202,7 @@ fn run() -> Result<(), String> {
                 _ => phi()?,
             };
             let backend = Tapaal::new(&pnml, net, property.atoms, limits);
-            solve_on(&args, backend, names, phi, Vec::new(), start)
+            solve_on(&args, backend, names, phi, Vec::new(), Vec::new(), start)
         }
         other => Err(format!("unknown back end {other:?}")),
     }
@@ -178,8 +214,12 @@ fn solve_on<B: Backend>(
     mut atoms: BTreeSet<Arc<str>>,
     phi: Formula,
     groups: Vec<Vec<Arc<str>>>,
+    negatives: Vec<gawain::oracle::Lasso>,
     start: Instant,
 ) -> Result<(), String> {
+    if args.negatives && negatives.is_empty() {
+        return Err("--negatives on needs a trace set with negatives".to_string());
+    }
     atoms.extend(phi.atoms());
     let semantics = backend.semantics();
     let runs = backend.runs().unwrap_or_default().to_vec();
@@ -203,26 +243,47 @@ fn solve_on<B: Backend>(
         let initial = runs.iter().map(first).collect();
         (Oracle::memo_only(backend), initial)
     };
-    let known = Known {
+    let mut known = Known {
         atoms: atoms.into_iter().collect(),
         semantics,
         groups,
         runs,
+        negatives,
         initial,
     };
-    let mut solver = Solver::new(&phi, &known, spot, |f| oracle.check(f))?;
-    solver.deadline = args.budget.map(|budget| start + budget);
-    solver.most = args.most;
-    let mut tiers: Vec<(Tier, f64)> = Vec::new();
     let found = |tiers: &[(Tier, f64)]| tiers.iter().filter(|t| !t.0.members.is_empty()).count();
-    while tiers.len() <= args.cost
-        && found(&tiers) < args.tiers
-        && tiers.last().is_none_or(|t| t.0.whole)
-    {
-        let tier = solver.tier();
-        tiers.push((tier, start.elapsed().as_secs_f64()));
-    }
-    let stats = solver.stats;
+    let mut asked: Vec<String> = Vec::new();
+    let (tiers, stats) = loop {
+        let round = Instant::now();
+        let mut solver = Solver::new(&phi, &known, spot, |f| oracle.check(f))?;
+        solver.deadline = args.budget.map(|budget| round + budget);
+        solver.most = args.most;
+        let mut tiers: Vec<(Tier, f64)> = Vec::new();
+        while tiers.len() <= args.cost
+            && found(&tiers) < args.tiers
+            && tiers.last().is_none_or(|t| t.0.whole)
+        {
+            let tier = solver.tier();
+            tiers.push((tier, round.elapsed().as_secs_f64()));
+        }
+        let listed: Vec<_> = tiers.iter().flat_map(|t| t.0.members.clone()).collect();
+        let question = match (&args.psi, listed.len()) {
+            (Some(_), 2..) if asked.len() < args.ask => solver.question(&listed),
+            _ => None,
+        };
+        let stats = solver.stats;
+        drop(solver);
+        let (Some(word), Some(psi)) = (question, &args.psi) else {
+            break (tiers, stats);
+        };
+        let letters = || word.prefix().iter().chain(word.cycle());
+        let used: BTreeSet<_> = letters().flatten().collect();
+        asked.push(format!("[{},{}]", letters().count(), used.len()));
+        match word.satisfies(psi) {
+            true => known.runs.push(word),
+            false => known.negatives.push(word),
+        }
+    };
     let closest = tiers.iter().position(|t| !t.0.members.is_empty());
     let decided = |t: &(Tier, f64)| t.0.whole && t.0.undecided.is_empty() && t.0.unsure == 0;
     let status = match closest {
@@ -254,7 +315,7 @@ fn solve_on<B: Backend>(
         .collect();
     let names: Vec<String> = known.atoms.iter().map(|a| json(a)).collect();
     println!(
-        "{{\"name\":{},\"status\":\"{status}\",\"cost\":{},\"semantics\":\"{}\",\"phi\":{},\"atoms\":[{}],\"init\":{},\"tiers\":[{}],\"meanings\":{},\"candidates\":{},\"implications\":{},\"checks\":{},\"backend_calls\":{},\"wall\":{:.3}}}",
+        "{{\"name\":{},\"status\":\"{status}\",\"cost\":{},\"semantics\":\"{}\",\"phi\":{},\"atoms\":[{}],\"init\":{},\"tiers\":[{}],\"meanings\":{},\"candidates\":{},\"implications\":{},\"checks\":{},\"backend_calls\":{},\"asked\":[{}],\"negatives\":{},\"wall\":{:.3}}}",
         json(&args.name),
         closest.map_or("null".to_string(), |c| c.to_string()),
         if finite { "finite" } else { "infinite" },
@@ -267,6 +328,8 @@ fn solve_on<B: Backend>(
         stats.implications,
         stats.checks,
         oracle.counters().backend_calls,
+        asked.join(","),
+        known.negatives.len(),
         start.elapsed().as_secs_f64(),
     );
     Ok(())
